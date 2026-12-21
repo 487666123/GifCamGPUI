@@ -62,21 +62,31 @@ Windows 10 2004 及以上版本、Windows 11，x64。双击 `GifCamGPUI.exe` 启
 
 ## WebP 导出
 
-在「设置 → WebP 导出」调整参数。可将 WebP 设为默认保存格式，或在默认 GIF 时从「保存」菜单选择「导出为 WebP 动图…」。默认 WebP 时，停止录制后调用 FFmpeg 生成 WebP，录制期间跳过 GIF 预编码。预览、文件大小和帧统计均依赖这次 WebP 编码。
+在「设置 → WebP 导出」调整参数。可将 WebP 设为默认保存格式，或在默认 GIF 时从「保存」菜单选择「导出为 WebP 动图…」。默认 WebP 时，停止录制后使用内置 libwebp 生成动图，录制期间跳过 GIF 预编码。预览、文件大小和帧统计均依赖这次 WebP 编码。
 
 - 默认有损压缩，图像质量 80（0～100）。降低质量通常能减小文件。无损压缩保留缩放后的画面颜色，质量值影响压缩所用的计算量。
 - 压缩等级 0～6，默认 2。等级越高，通常编码越慢，文件可能更小。
 - 导出缩放 10%～100%，默认 100%。缩小时使用双线性算法，输出宽高各不超过 16383 像素。
 - 帧率上限 0～100 FPS，默认 0，沿用当前录制帧率。指定上限只会降低帧率，不会提升帧率。
 
-## 工具与其他格式
+## 视频导出
 
-可单独移动 `GifCamGPUI.exe` 使用。GIF 编码由应用内置，无需额外工具。
+从 v0.1.1 起，可单独移动 `GifCamGPUI.exe` 使用。所有格式都在程序内生成，无需安装 FFmpeg。视频不含音频，按当前录制帧率导出，不套用动图的缩放和帧率设置。
 
-MP4（H.264）、AVI（未压缩）和 WebP 动图（需 `libwebp_anim`）使用 PATH 中的 `ffmpeg.exe`，无音频，不套用 GIF 参数。MP4 和 AVI 始终使用当前录制帧率和原始尺寸。
+- MP4 使用 OpenH264，支持长边不超过 3840 像素、短边不超过 2160 像素的画面。宽高为奇数时会在右侧或下方补黑边，使宽高为偶数，最小为 16 × 16。
+- AVI 以原始尺寸保存未压缩的 24 位画面，文件较大，保存前请预留足够的磁盘空间。
+
+[内置编码与封装库许可声明](codec-licenses.txt)
 
 ## 构建
 
 Rust MSVC、Visual Studio C++ 构建工具与 Windows SDK。运行 `cargo build --release --locked`，产物为 `target\release\gifcam-gpui.exe`。应用图标从 `assets/app.svg` 生成并嵌入可执行文件。
 
-精简版使用 `cargo build --profile compact --locked`，产物为 `target\compact\gifcam-gpui.exe`。该配置保留 Release 的优化等级，启用完整 LTO、单代码生成单元和符号剥离，构建时间通常更长。
+发布版使用 Compact 配置，启用完整 LTO、单代码生成单元和符号剥离。以下命令在独立的 PowerShell 会话中执行：
+
+```powershell
+$env:RUSTFLAGS = "--remap-path-prefix=$HOME=/build -C target-feature=+crt-static"
+cargo build --profile compact --locked --target x86_64-pc-windows-msvc
+```
+
+产物为 `target\x86_64-pc-windows-msvc\compact\gifcam-gpui.exe`。

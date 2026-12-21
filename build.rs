@@ -4,6 +4,7 @@ use std::{fs, io::Cursor, path::PathBuf};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=assets/app.svg");
+    println!("cargo:rerun-if-changed=docs/codec-licenses.txt");
     println!("cargo:rerun-if-changed=build.rs");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let tree = usvg::Tree::from_data(include_bytes!("assets/app.svg"), &usvg::Options::default())?;
@@ -28,6 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let file = out.join("app.ico");
     icons.write(fs::File::create(&file)?)?;
     winresource::WindowsResource::new()
+        .append_rc_content(r#"101 RCDATA "docs/codec-licenses.txt""#)
         .set_icon_with_id(&file.to_string_lossy(), "1")
         .set("FileDescription", "GifCam GPUI")
         .set("ProductName", "GifCam GPUI")

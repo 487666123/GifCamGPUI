@@ -12,7 +12,7 @@
 2. 按空格开始录制，再按一次停止。继续录制会追加到当前内容，按 `Ctrl+N` 新建。
 3. 按 `Ctrl+P` 预览，按 `Ctrl+S` 保存。默认格式是 GIF，可在「保存」菜单中切换为 WebP。
 
-GIF 编码已内置。生成 WebP、MP4 或 AVI 需要将 [FFmpeg](https://ffmpeg.org/download.html) 的 `bin` 目录加入 `PATH`，其中 WebP 动图需要 `libwebp_anim` 编码器。录制不含音频。
+从 v0.1.1 起，GIF、WebP、MP4 和 AVI 导出均已内置。只需一个 EXE，无需安装 FFmpeg 或配置环境变量。录制不含音频。
 
 ## 常用快捷键
 
@@ -33,4 +33,4 @@ GIF 编码已内置。生成 WebP、MP4 或 AVI 需要将 [FFmpeg](https://ffmpe
 cargo build --profile compact --locked
 ```
 
-生成的程序位于 `target\compact\gifcam-gpui.exe`。
+生成的程序位于 `target\compact\gifcam-gpui.exe`。发布版同时静态链接 MSVC 运行库，构建方式见[使用指南](docs/usage.md#构建)。

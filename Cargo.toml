@@ -1,6 +1,6 @@
 [package]
 name = "gifcam-gpui"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 
 [build-dependencies]
@@ -17,6 +17,11 @@ gpui-base = "=1.1.0"
 raw-window-handle = "0.6"
 gif = "0.14"
 image = { version = "0.25", default-features = false, features = ["gif", "webp"] }
+libwebp-sys = "0.14.5"
+mp4 = "0.14"
+openh264 = { version = "0.9.10", default-features = false, features = ["source"] }
+oxideav-avi = "0.0.12"
+oxideav-core = "0.1"
 rayon = "1"
 quantette = { version = "0.6", default-features = false, features = ["std"] }
 global-hotkey = "0.11"

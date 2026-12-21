@@ -116,24 +116,29 @@ impl EncodedFile {
         cache: &FrameCache,
     ) -> Result<Self> {
         validate(film, progress)?;
-        let (path, mut report) = if out == Output::Gif {
-            let report = gif::write(tmp.as_file(), film, cfg, progress, cache)?;
-            (tmp.into_temp_path(), report)
-        } else {
-            // 在 FFmpeg 接管临时文件前释放 Windows 文件句柄。
-            let path = tmp.into_temp_path();
-            video::write(&path, out.ext(), film, cfg, progress)?;
-            let mut report = Report {
+        let file = tmp.as_file();
+        let mut report = match out {
+            Output::Gif => gif::write(file, film, cfg, progress, cache)?,
+            Output::Webp => Report {
                 format: out,
+                stats: webp::write(file, film, cfg, progress)?,
                 ..Default::default()
-            };
-            if out == Output::Webp {
-                report.stats = webp::stats(&path, progress)?;
+            },
+            Output::Mp4 | Output::Avi => {
+                let fps = cfg.fps[cfg.rate];
+                if out == Output::Mp4 {
+                    video::mp4(file, film, fps, progress)?;
+                } else {
+                    video::avi(file, film, fps, progress)?;
+                }
+                Report {
+                    format: out,
+                    ..Default::default()
+                }
             }
-            (path, report)
         };
         progress.check()?;
-        report.bytes = std::fs::metadata(&path)?.len();
+        report.bytes = file.metadata()?.len();
         ensure!(
             report.bytes > 0
                 && (!matches!(out, Output::Gif | Output::Webp) || !report.stats.is_empty()),
@@ -141,7 +146,7 @@ impl EncodedFile {
             crate::tr("编码结果为空", "Empty output")
         );
         Ok(Self {
-            path,
+            path: tmp.into_temp_path(),
             report: Arc::new(report),
         })
     }

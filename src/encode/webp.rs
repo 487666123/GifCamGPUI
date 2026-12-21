@@ -1,14 +1,130 @@
-use super::{Progress, Stat};
-use anyhow::{Result, ensure};
+use super::{Progress, Stat, video::timeline};
+use crate::{
+    frames::{Shot, dimensions},
+    settings::{Settings, scale_size},
+    tr,
+};
+use anyhow::{Context, Result, ensure};
+use image::imageops::{FilterType, resize};
+use libwebp_sys as webp;
 use std::{
     fs::File,
-    io::{BufReader, Read, Seek, SeekFrom},
-    path::Path,
+    io::{Cursor, Read, Seek, SeekFrom, Write},
+    ptr,
 };
 
-// FFmpeg 可能合并相同帧。只读取最终 WebP 的块头和时长，跳过压缩图像数据。
-pub(super) fn stats(path: &Path, progress: &Progress) -> Result<Vec<Stat>> {
-    let mut file = BufReader::new(File::open(path)?);
+// 编码器和输出缓冲区由 libwebp 分配，取消或写入出错时也要释放。
+struct Animation {
+    encoder: *mut webp::WebPAnimEncoder,
+    picture: webp::WebPPicture,
+    data: webp::WebPData,
+}
+
+impl Drop for Animation {
+    fn drop(&mut self) {
+        unsafe {
+            webp::WebPAnimEncoderDelete(self.encoder);
+            webp::WebPPictureFree(&mut self.picture);
+            webp::WebPDataClear(&mut self.data);
+        }
+    }
+}
+
+pub(super) fn write(
+    mut file: &File,
+    film: &[Shot],
+    cfg: &Settings,
+    progress: &Progress,
+) -> Result<Vec<Stat>> {
+    let source = dimensions(film);
+    let (w, h) = scale_size(source, cfg.webp.scale);
+    ensure!(
+        w <= 16383 && h <= 16383,
+        "{}",
+        tr(
+            "WebP 宽高不能超过 16383 像素，请降低导出缩放。",
+            "WebP dimensions cannot exceed 16383 pixels. Reduce the export scale."
+        )
+    );
+    let init = tr("无法初始化 WebP 编码器", "Cannot initialize WebP encoder");
+    let failed = tr("WebP 编码失败", "WebP encoding failed");
+    let mut config = webp::WebPConfig::new().ok().context(init)?;
+    config.lossless = cfg.webp.lossless.into();
+    config.quality = cfg.webp.quality as f32;
+    config.method = cfg.webp.compression as i32;
+    let mut picture = webp::WebPPicture::new().ok().context(init)?;
+    picture.width = w as i32;
+    picture.height = h as i32;
+    picture.use_argb = 1;
+    // 默认动图选项为无限循环。每个画面只提交一次，用时间戳表示持续时长。
+    let encoder = unsafe {
+        webp::WebPAnimEncoderNewInternal(
+            picture.width,
+            picture.height,
+            ptr::null(),
+            webp::WebPGetMuxABIVersion(),
+        )
+    };
+    ensure!(!encoder.is_null(), "{init}");
+    let mut anim = Animation {
+        encoder,
+        picture,
+        data: webp::WebPData::default(),
+    };
+    let fps = cfg.webp_fps();
+    let timestamp = |i: u64| i32::try_from((i * 1000 + u64::from(fps) / 2) / u64::from(fps));
+    let count = timeline(film, fps, progress, |shot, frames| {
+        let img = shot.canvas(source)?;
+        let scaled;
+        let pixels = if source == (w, h) {
+            img.as_raw()
+        } else {
+            scaled = resize(&*img, w, h, FilterType::Triangle);
+            scaled.as_raw()
+        };
+        // BGRA 数据按行紧密排列，导入时复制到 picture 自有缓冲区。
+        unsafe {
+            ensure!(
+                webp::WebPPictureImportBGRA(&mut anim.picture, pixels.as_ptr(), (w * 4) as i32)
+                    != 0,
+                "{failed}"
+            );
+        }
+        // WebP 单帧时长只有 24 位，超长静止画面分段提交。
+        for i in frames.step_by(fps as usize * 14_400) {
+            progress.check()?;
+            let ms = timestamp(i)?;
+            ensure!(
+                unsafe { webp::WebPAnimEncoderAdd(anim.encoder, &mut anim.picture, ms, &config) }
+                    != 0,
+                "{failed}"
+            );
+        }
+        Ok(())
+    })?;
+    progress.check()?;
+    let end = timestamp(count)?;
+    // 空帧给出最后一帧的结束时间，输出数据在 anim 释放前始终有效。
+    let bytes = unsafe {
+        ensure!(
+            webp::WebPAnimEncoderAdd(anim.encoder, ptr::null_mut(), end, ptr::null()) != 0,
+            "{failed}"
+        );
+        ensure!(
+            webp::WebPAnimEncoderAssemble(anim.encoder, &mut anim.data) != 0
+                && !anim.data.bytes.is_null(),
+            "{failed}"
+        );
+        std::slice::from_raw_parts(anim.data.bytes, anim.data.size)
+    };
+    progress.check()?;
+    file.write_all(bytes)?;
+    stats(bytes, progress)
+}
+
+// libwebp 可能合并相同帧。直接读取成品中的块头和时长，跳过压缩图像数据。
+fn stats(data: &[u8], progress: &Progress) -> Result<Vec<Stat>> {
+    let mut file = Cursor::new(data);
     let mut header = [0; 12];
     file.read_exact(&mut header)?;
     let invalid = crate::tr("WebP 文件不完整", "Incomplete WebP file");
@@ -17,7 +133,7 @@ pub(super) fn stats(path: &Path, progress: &Progress) -> Result<Vec<Stat>> {
         "{invalid}"
     );
     let end = 8 + u64::from(u32::from_le_bytes(header[4..8].try_into()?));
-    ensure!(end <= file.get_ref().metadata()?.len(), "{invalid}");
+    ensure!(end <= data.len() as u64, "{invalid}");
     let mut frames = Vec::new();
     let mut pos = 12;
     while pos < end {
