@@ -1,14 +1,17 @@
 use super::{dialog, format_size, header, window_frame};
 use crate::{
     Recorder,
-    encode::Output,
+    encode::{EncodedFile, Output},
     frames::swap_rb,
     native::{Handle, WindowShape},
-    recorder::{Command, GifTask},
+    recorder::{Command, OutputTask},
     tr,
 };
 use gpui::{prelude::*, *};
-use image::{AnimationDecoder, codecs::gif::GifDecoder};
+use image::{
+    AnimationDecoder,
+    codecs::{gif::GifDecoder, webp::WebPDecoder},
+};
 use std::{
     fs::File,
     io::BufReader,
@@ -105,7 +108,7 @@ impl Preview {
 
     pub fn load(
         &mut self,
-        task: GifTask,
+        task: OutputTask,
         dimensions: (u32, u32),
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -129,7 +132,7 @@ impl Preview {
                 .update(cx, |p, cx| {
                     p.title = format!(
                         "{}    {width} × {height}     {}",
-                        tr("预览", "Preview"),
+                        file.report.format.name(),
                         format_size(file.report.bytes)
                     );
                     cx.notify();
@@ -138,12 +141,12 @@ impl Preview {
             {
                 return;
             }
-            // 预览读取最终 GIF，限制解码队列，避免把长录屏再次全部展开到内存。
+            // 直接解码待保存的动图，限制队列以免把长录屏全部展开到内存。
             let (tx, rx) = mpsc::sync_channel(2);
             let worker = std::thread::Builder::new()
                 .name("preview".into())
                 .spawn(move || {
-                    if let Err(err) = decode(&file.path, &tx) {
+                    if let Err(err) = decode(&file, &tx) {
                         let _ = tx.send(Err(format!("{err:#}")));
                     }
                 });
@@ -190,11 +193,24 @@ impl Preview {
 
 type PreviewFrame = Result<(Arc<RenderImage>, u32), String>;
 
-fn decode(path: &std::path::Path, tx: &mpsc::SyncSender<PreviewFrame>) -> anyhow::Result<()> {
+fn decode(file: &EncodedFile, tx: &mpsc::SyncSender<PreviewFrame>) -> anyhow::Result<()> {
     loop {
-        let dec = GifDecoder::new(BufReader::new(File::open(path)?))?;
+        let reader = BufReader::new(File::open(&file.path)?);
+        let frames = match file.report.format {
+            Output::Gif => GifDecoder::new(reader)?.into_frames(),
+            Output::Webp => {
+                let decoder = WebPDecoder::new(reader)?;
+                if decoder.has_animation() {
+                    decoder.into_frames()
+                } else {
+                    let image = image::DynamicImage::from_decoder(decoder)?.into_rgba8();
+                    image::Frames::new(Box::new(std::iter::once(Ok(image::Frame::new(image)))))
+                }
+            }
+            _ => anyhow::bail!("{}", tr("不支持此预览格式", "Unsupported preview format")),
+        };
         let mut count = 0;
-        for frame in dec.into_frames() {
+        for frame in frames {
             let mut frame = frame?;
             swap_rb(frame.buffer_mut());
             let (num, den) = frame.delay().numer_denom_ms();
@@ -207,7 +223,7 @@ fn decode(path: &std::path::Path, tx: &mpsc::SyncSender<PreviewFrame>) -> anyhow
         anyhow::ensure!(
             count > 0,
             "{}",
-            tr("GIF 没有可用帧", "GIF contains no frames")
+            tr("动图没有可用帧", "Animation contains no frames")
         );
         if count == 1 {
             return Ok(());
@@ -234,7 +250,7 @@ impl Render for Preview {
                     cx.defer(move |cx| {
                         let _ = main.update(cx, |s, w, cx| {
                             if s.hwnd.enabled() {
-                                s.action(Command::Save(Output::Gif), false, w, cx);
+                                s.action(Command::SaveDefault, false, w, cx);
                             }
                         });
                     });

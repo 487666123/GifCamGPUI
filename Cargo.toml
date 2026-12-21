@@ -16,7 +16,7 @@ gpui_platform = "0.3.0"
 gpui-base = "=1.1.0"
 raw-window-handle = "0.6"
 gif = "0.14"
-image = { version = "0.25", default-features = false, features = ["gif"] }
+image = { version = "0.25", default-features = false, features = ["gif", "webp"] }
 rayon = "1"
 quantette = { version = "0.6", default-features = false, features = ["std"] }
 global-hotkey = "0.11"
@@ -25,7 +25,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 chrono = "0.4"
-windows = { version = "0.62", features = ["Win32_Graphics_Imaging", "Win32_System_Com"] }
+windows = { version = "0.62", features = [
+    "Win32_Graphics_Imaging", "Win32_System_Com",
+    "Graphics_Capture", "Graphics_DirectX_Direct3D11",
+    "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Dwm", "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture",
+] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_System_SystemServices", "Win32_UI_HiDpi"] }
 
 [profile.release]

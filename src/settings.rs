@@ -8,33 +8,19 @@ pub enum Mode {
     Quantize,
     Nearest,
     Fixed,
-    Twenty,
     Gray,
     Mono,
-    Custom,
     Windows,
 }
 
 impl Mode {
-    pub fn color_limit(self, custom: usize) -> usize {
+    pub fn fixed_colors(self) -> Option<usize> {
         match self {
-            Self::Twenty => 20,
-            Self::Mono => 2,
-            Self::Custom => custom,
-            _ => 256,
+            Self::Fixed => Some(256),
+            Self::Mono => Some(2),
+            _ => None,
         }
     }
-
-    pub const ALL: [(Self, &'static str, &'static str); 8] = [
-        (Self::Quantize, "自适应调色", "Quantize"),
-        (Self::Nearest, "最近色", "Nearest"),
-        (Self::Fixed, "256 色", "256 colors"),
-        (Self::Twenty, "20 色", "20 colors"),
-        (Self::Gray, "灰度", "Grayscale"),
-        (Self::Mono, "黑白", "Monochrome"),
-        (Self::Custom, "自定义颜色数…", "Custom color count…"),
-        (Self::Windows, "Windows 调色", "Quantize Windows"),
-    ];
 }
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
@@ -49,7 +35,10 @@ pub enum ScaleFilter {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GifSettings {
+    pub mode: Mode,
+    pub colors: usize,
     pub scale: u32,
+    pub upscale: u32,
     pub fps: u32,
     pub filter: ScaleFilter,
 }
@@ -57,7 +46,10 @@ pub struct GifSettings {
 impl Default for GifSettings {
     fn default() -> Self {
         Self {
+            mode: Mode::Quantize,
+            colors: 256,
             scale: 100,
+            upscale: 100,
             fps: 0,
             filter: ScaleFilter::default(),
         }
@@ -65,7 +57,11 @@ impl Default for GifSettings {
 }
 
 impl GifSettings {
-    // 原尺寸下保留用户选择，但切换算法无需使已有 GIF 和预编码失效。
+    pub fn color_limit(&self) -> usize {
+        self.mode.fixed_colors().unwrap_or(self.colors)
+    }
+
+    // 只有缩小时使用所选算法，放大固定用最近邻。
     pub fn resize_filter(&self) -> Option<image::imageops::FilterType> {
         use image::imageops::FilterType;
         (self.scale < 100).then_some(match self.filter {
@@ -76,10 +72,47 @@ impl GifSettings {
         })
     }
 
-    pub fn size(&self, (w, h): (u32, u32)) -> (u32, u32) {
-        let scaled = |n: u32| ((n * self.scale + 50) / 100).max(1);
-        (scaled(w), scaled(h))
+    pub fn scaled_size(&self, source: (u32, u32)) -> (u32, u32) {
+        scale_size(source, self.scale)
     }
+
+    pub fn size(&self, source: (u32, u32)) -> (u32, u32) {
+        scale_size(self.scaled_size(source), self.upscale)
+    }
+}
+
+pub fn scale_size((w, h): (u32, u32), percent: u32) -> (u32, u32) {
+    let scaled = |n: u32| ((n * percent + 50) / 100).max(1);
+    (scaled(w), scaled(h))
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebpSettings {
+    pub quality: u32,
+    pub compression: u32,
+    pub scale: u32,
+    pub fps: u32,
+    pub lossless: bool,
+}
+
+impl Default for WebpSettings {
+    fn default() -> Self {
+        Self {
+            quality: 80,
+            compression: 2,
+            scale: 100,
+            fps: 0,
+            lossless: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub enum DefaultFormat {
+    #[default]
+    Gif,
+    Webp,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -94,10 +127,11 @@ pub struct Settings {
     pub hotkey: bool,
     pub remember: bool,
     pub skip_new_confirmation: bool,
+    pub skip_exit_confirmation: bool,
     pub position: Option<[i32; 4]>,
-    pub mode: Mode,
-    pub colors: usize,
+    pub default_format: DefaultFormat,
     pub gif: GifSettings,
+    pub webp: WebpSettings,
 }
 
 impl Default for Settings {
@@ -112,19 +146,47 @@ impl Default for Settings {
             hotkey: false,
             remember: false,
             skip_new_confirmation: false,
+            skip_exit_confirmation: false,
             position: None,
-            mode: Mode::Quantize,
-            colors: 128,
+            default_format: DefaultFormat::Gif,
             gif: GifSettings::default(),
+            webp: WebpSettings::default(),
         }
     }
 }
 
 impl Settings {
+    pub fn webp_fps(&self) -> u32 {
+        let fps = self.fps[self.rate];
+        if self.webp.fps == 0 {
+            fps
+        } else {
+            fps.min(self.webp.fps)
+        }
+    }
+
+    pub fn output_size(&self, source: (u32, u32)) -> (u32, u32) {
+        match self.default_format {
+            DefaultFormat::Gif => self.gif.size(source),
+            DefaultFormat::Webp => scale_size(source, self.webp.scale),
+        }
+    }
+
+    pub fn same_output(&self, other: &Self) -> bool {
+        self.default_format == other.default_format
+            && match self.default_format {
+                DefaultFormat::Gif => self.same_gif(other),
+                DefaultFormat::Webp => {
+                    self.webp == other.webp && self.webp_fps() == other.webp_fps()
+                }
+            }
+    }
+
     pub fn same_gif(&self, other: &Self) -> bool {
-        self.mode == other.mode
-            && self.mode.color_limit(self.colors) == other.mode.color_limit(other.colors)
+        self.gif.mode == other.gif.mode
+            && self.gif.color_limit() == other.gif.color_limit()
             && self.gif.scale == other.gif.scale
+            && self.gif.upscale == other.gif.upscale
             && self.gif.fps == other.gif.fps
             && self.gif.resize_filter() == other.gif.resize_filter()
     }
@@ -135,6 +197,27 @@ impl Settings {
             .unwrap_or_default()
             .join("GifCamGPUI/settings.json")
     }
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        // 旧版仅自定义模式读取顶层 colors，其他模式可能残留未使用的颜色数。
+        let mut data: serde_json::Map<_, _> = serde_json::from_slice(bytes)?;
+        let mode = data.remove("mode");
+        let colors = data.remove("colors");
+        let mut cfg: Self = serde_json::from_value(data.into())?;
+        if let Some(mode) = mode {
+            match mode.as_str() {
+                Some("Twenty") => cfg.gif.colors = 20,
+                Some("Custom") => {
+                    cfg.gif.colors = colors
+                        .map(serde_json::from_value)
+                        .transpose()?
+                        .unwrap_or(128);
+                }
+                _ => cfg.gif.mode = serde_json::from_value(mode)?,
+            }
+        }
+        Ok(cfg)
+    }
+
     pub fn load() -> Result<Self> {
         let path = Self::path();
         let bytes = match fs::read(&path) {
@@ -142,13 +225,18 @@ impl Settings {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e.into()),
         };
-        let mut s: Self = serde_json::from_slice(&bytes)?;
+        let mut s = Self::decode(&bytes)?;
         s.rate = s.rate.min(2);
         s.fps = s.fps.map(|n| n.clamp(1, 100));
-        s.colors = s.colors.clamp(2, 256);
+        s.gif.colors = s.gif.colors.clamp(2, 256);
         s.limit_mb = s.limit_mb.clamp(16, 65536);
         s.gif.scale = s.gif.scale.clamp(10, 100);
+        s.gif.upscale = s.gif.upscale.clamp(100, 1000);
         s.gif.fps = s.gif.fps.min(100);
+        s.webp.quality = s.webp.quality.min(100);
+        s.webp.compression = s.webp.compression.min(6);
+        s.webp.scale = s.webp.scale.clamp(10, 100);
+        s.webp.fps = s.webp.fps.min(100);
         Ok(s)
     }
     pub fn save(&self) -> Result<()> {
@@ -157,7 +245,7 @@ impl Settings {
         fs::create_dir_all(dir)?;
         // 只在确实要写入时备份损坏的配置，读取或备份失败时保留原文件。
         match fs::read(&path) {
-            Ok(data) if serde_json::from_slice::<Self>(&data).is_err() => {
+            Ok(data) if Self::decode(&data).is_err() => {
                 let mut backup = tempfile::Builder::new()
                     .prefix("settings-invalid-")
                     .suffix(".json")

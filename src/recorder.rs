@@ -1,10 +1,10 @@
 use crate::{
     ENGLISH,
-    capture::Recording,
-    encode::{self, FrameCache, GifFile, Output, Progress},
+    capture::{CaptureMode, Recording},
+    encode::{self, EncodedFile, FrameCache, Output, Progress},
     frames::{self, Film},
-    native::{self, DiscardChoice, Handle, WindowShape},
-    settings::{Mode, Settings},
+    native::{self, Area, DiscardChoice, Handle, TargetWindow, WindowShape},
+    settings::{DefaultFormat, Settings},
     tr,
     ui::{self, SidebarScroll, format_size},
 };
@@ -20,17 +20,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) type GifTask = Shared<Task<Result<Arc<GifFile>, String>>>;
+pub(crate) type OutputTask = Shared<Task<Result<Arc<EncodedFile>, String>>>;
 
-struct GifJob {
+struct OutputJob {
     cfg: Settings,
     progress: Arc<Progress>,
-    task: GifTask,
+    task: OutputTask,
 }
 
-impl GifJob {
+impl OutputJob {
     fn matches(&self, cfg: &Settings) -> bool {
-        self.cfg.same_gif(cfg)
+        self.cfg.same_output(cfg)
             && !self.progress.cancel.load(Relaxed)
             && !matches!(self.task.peek(), Some(Err(_)))
     }
@@ -42,20 +42,32 @@ pub(crate) enum Command {
     Open,
     Rate(usize),
     Select,
+    RestoreRegion,
     FullScreen,
+    PickWindow,
+    SelectWindow(TargetWindow),
     Cursor,
     Disk,
     Hotkey,
     Remember,
-    RestoreConfirmation,
+    RestoreNewConfirmation,
+    RestoreExitConfirmation,
     Settings,
-    Palette(Mode),
     Preview,
     Profile,
+    SetDefaultFormat(DefaultFormat),
+    SaveDefault,
     Save(Output),
 }
 
-// 前台操作互斥，后台 GIF 准备和预览可以独立进行。
+#[derive(Clone, Copy, PartialEq)]
+enum DiscardReason {
+    New,
+    Open,
+    Exit,
+}
+
+// 前台操作互斥，后台动图生成和预览可以独立进行。
 pub(crate) enum Operation {
     Idle,
     Confirming,
@@ -90,11 +102,12 @@ pub(crate) struct Recorder {
     pub(crate) shape: Option<WindowShape>,
     pub(crate) cfg: Settings,
     saved: Settings,
-    pub(crate) full: bool,
+    pub(crate) mode: CaptureMode,
+    region: Area,
     pub(crate) film: Film,
     pub(crate) operation: Operation,
     cache: FrameCache,
-    gif: Option<GifJob>,
+    output: Option<OutputJob>,
     preview: Option<WindowHandle<ui::Preview>>,
     opening_preview: bool,
     dirty: bool,
@@ -165,11 +178,12 @@ impl Recorder {
             shape: None,
             cfg,
             saved,
-            full: false,
+            mode: CaptureMode::Region,
+            region: hwnd.area(),
             film: vec![],
             operation: Operation::Idle,
             cache: FrameCache::default(),
-            gif: None,
+            output: None,
             preview: None,
             opening_preview: false,
             dirty: false,
@@ -178,9 +192,44 @@ impl Recorder {
         }
     }
 
+    fn region_area(&self) -> Area {
+        if self.mode == CaptureMode::Region {
+            self.hwnd.area()
+        } else {
+            self.region
+        }
+    }
+
+    fn set_mode(&mut self, mode: CaptureMode, cx: &mut Context<Self>) {
+        if self.mode == mode {
+            return;
+        }
+        let was_region = self.mode == CaptureMode::Region;
+        if was_region {
+            self.region = self.hwnd.area();
+        }
+        self.mode = mode;
+        self.scroll = None;
+        self.sidebar.set_offset(Default::default());
+        let region = self.region;
+        let hwnd = self.hwnd;
+        if was_region || mode == CaptureMode::Region {
+            // 调整原生窗口可能同步触发 GPUI 的尺寸消息，先退出当前事件。
+            cx.foreground_executor()
+                .spawn(async move {
+                    hwnd.panel(mode != CaptureMode::Region);
+                    if mode == CaptureMode::Region {
+                        hwnd.fit(region);
+                    }
+                })
+                .detach();
+        }
+        cx.notify();
+    }
+
     fn persist(&mut self) {
         if self.cfg.remember && !self.hwnd.minimized() {
-            self.cfg.position = Some(self.hwnd.area().array());
+            self.cfg.position = Some(self.region_area().array());
         }
         if self.cfg != self.saved {
             match self.cfg.save() {
@@ -205,8 +254,14 @@ impl Recorder {
             self.status.clear();
         }
         let hwnd = self.hwnd;
-        let area = hwnd.area();
-        if area.w != width || area.h != height {
+        let area = self.region_area();
+        if self.mode != CaptureMode::Region {
+            self.region = Area {
+                w: width,
+                h: height,
+                ..area
+            };
+        } else if area.w != width || area.h != height {
             cx.foreground_executor()
                 .spawn(async move {
                     hwnd.fit(native::Area {
@@ -216,25 +271,31 @@ impl Recorder {
                     });
                 })
                 .detach();
-            self.full = false;
         }
         self.persist();
         if !self.cfg.same_gif(&previous) {
             self.cache = FrameCache::default();
-            self.refresh_gif(cx);
         } else if previous.limit_mb != self.cfg.limit_mb {
             self.cache.resize(&self.cfg, frames::memory(&self.film));
+        }
+        if !self.cfg.same_output(&previous) {
+            self.refresh_output(cx);
         }
         cx.notify();
     }
     fn confirm_discard(
         &mut self,
-        new_recording: bool,
+        reason: DiscardReason,
         w: &mut Window,
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        if !self.dirty || (new_recording && self.cfg.skip_new_confirmation) {
+        let skip = match reason {
+            DiscardReason::New => self.cfg.skip_new_confirmation,
+            DiscardReason::Exit => self.cfg.skip_exit_confirmation,
+            DiscardReason::Open => false,
+        };
+        if !self.dirty || skip {
             then(self, w, cx);
             return;
         }
@@ -242,7 +303,9 @@ impl Recorder {
         let hwnd = self.hwnd;
         cx.spawn_in(w, async move |this, cx| {
             let choice = cx
-                .background_spawn(async move { hwnd.confirm_discard(new_recording) })
+                .background_spawn(
+                    async move { hwnd.confirm_discard(reason != DiscardReason::Open) },
+                )
                 .await;
             let _ = this.update_in(cx, |s, w, cx| {
                 s.operation = Operation::Idle;
@@ -250,9 +313,13 @@ impl Recorder {
                     DiscardChoice::Cancel => {}
                     DiscardChoice::Discard => then(s, w, cx),
                     DiscardChoice::DiscardAndRemember => {
-                        s.cfg.skip_new_confirmation = true;
-                        then(s, w, cx);
+                        match reason {
+                            DiscardReason::New => s.cfg.skip_new_confirmation = true,
+                            DiscardReason::Exit => s.cfg.skip_exit_confirmation = true,
+                            DiscardReason::Open => {}
+                        }
                         s.persist();
+                        then(s, w, cx);
                     }
                 }
                 cx.notify();
@@ -273,20 +340,21 @@ impl Recorder {
             return false;
         }
         if self.dirty {
-            self.confirm_discard(false, w, cx, |s, w, cx| {
-                s.close_gif(cx);
+            self.confirm_discard(DiscardReason::Exit, w, cx, |s, w, cx| {
+                s.close_output(cx);
                 s.persist();
                 w.remove_window();
             });
             return false;
         }
-        self.close_gif(cx);
+        self.close_output(cx);
         self.persist();
         true
     }
     fn tick(&mut self, w: &mut Window, cx: &mut Context<Self>) -> u64 {
         let before = self.shape;
-        self.hwnd.shape(&mut self.shape, true);
+        self.hwnd
+            .shape(&mut self.shape, self.mode == CaptureMode::Region);
         if before != self.shape {
             cx.notify();
         }
@@ -296,7 +364,7 @@ impl Recorder {
                     self.operation = Operation::Idle;
                     self.film = film;
                     self.dirty |= !self.film.is_empty();
-                    if self.full {
+                    if self.mode == CaptureMode::FullScreen {
                         self.hwnd.exclude(false);
                     }
                     self.status = format!(
@@ -308,14 +376,14 @@ impl Recorder {
                     if let Err(e) = res {
                         self.hwnd.error(&format!("{e:#}"));
                     }
-                    self.refresh_gif(cx);
+                    self.refresh_output(cx);
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.operation = Operation::Idle;
                     self.cache = FrameCache::default();
                     self.hwnd.exclude(false);
                     self.status = tr("录制线程中断", "Recording interrupted").into();
-                    self.refresh_gif(cx);
+                    self.refresh_output(cx);
                 }
                 Err(TryRecvError::Empty) => {}
             }
@@ -350,11 +418,20 @@ impl Recorder {
         if !self.operation.idle() {
             return;
         }
-        if self.hwnd.minimized() && !self.full {
+        if self.hwnd.minimized() && self.mode == CaptureMode::Region {
             self.hwnd.show(true);
             return;
         }
-        if self.full && !self.hwnd.exclude(true) {
+        if let CaptureMode::Window(target) = self.mode
+            && !target.available()
+        {
+            self.hwnd.error(tr(
+                "请还原或重新选择要录制的窗口。",
+                "Restore or reselect the window to record.",
+            ));
+            return;
+        }
+        if self.mode == CaptureMode::FullScreen && !self.hwnd.exclude(true) {
             self.hwnd.error(tr(
                 "系统无法从全屏录制中排除本窗口，请使用区域录制。",
                 "Cannot exclude this window from full screen capture. Use region capture.",
@@ -367,13 +444,13 @@ impl Recorder {
         self.status.clear();
         match Recording::start(
             self.hwnd,
-            self.full,
+            self.mode,
             self.cfg.clone(),
             self.film.clone(),
             self.cache.clone(),
         ) {
             Ok(rec) => {
-                self.invalidate_gif();
+                self.invalidate_output();
                 self.operation = Operation::Recording(rec);
                 self.update_preview(cx);
             }
@@ -419,14 +496,14 @@ impl Recorder {
                 s.operation = Operation::Idle;
                 s.status.clear();
                 match result {
-                    Ok(film) => s.confirm_discard(false, w, cx, move |s, _, cx| {
+                    Ok(film) => s.confirm_discard(DiscardReason::Open, w, cx, move |s, _, cx| {
                         let (width, height) = frames::dimensions(&film);
-                        s.invalidate_gif();
+                        s.invalidate_output();
                         s.cache = FrameCache::default();
                         s.film = film;
                         s.dirty = false;
-                        s.full = false;
-                        let area = s.hwnd.area();
+                        let area = s.region_area();
+                        s.set_mode(CaptureMode::Region, cx);
                         let screen = s.hwnd.screen();
                         if width as i32 + 120 < screen.w && height as i32 + 80 < screen.h {
                             let hwnd = s.hwnd;
@@ -446,7 +523,7 @@ impl Recorder {
                             s.film.len(),
                             tr("帧", "frames")
                         );
-                        s.refresh_gif(cx);
+                        s.refresh_output(cx);
                     }),
                     Err(err) => s
                         .hwnd
@@ -468,6 +545,7 @@ impl Recorder {
             });
             let result = cx.background_spawn(async move { rx.recv().ok() }).await;
             if let Some(Ok(Some((a, _)))) = &result {
+                hwnd.panel(false);
                 hwnd.fit(*a);
             }
             hwnd.show(true);
@@ -475,7 +553,7 @@ impl Recorder {
                 s.operation = Operation::Idle;
                 match result {
                     Some(Ok(Some((_, now)))) => {
-                        s.full = false;
+                        s.mode = CaptureMode::Region;
                         s.hwnd.shape(&mut s.shape, true);
                         if now {
                             s.toggle(w, cx);
@@ -490,22 +568,31 @@ impl Recorder {
         .detach();
     }
     pub(crate) fn preparing(&self) -> Option<&Progress> {
-        self.gif
+        self.output
             .as_ref()
             .filter(|job| job.task.peek().is_none())
             .map(|job| &*job.progress)
     }
 
-    fn close_gif(&mut self, cx: &mut Context<Self>) {
-        self.invalidate_gif();
+    pub(crate) fn output_size_label(&self) -> Option<String> {
+        let file = self.output.as_ref()?.task.peek()?.as_ref().ok()?;
+        Some(format!(
+            "{} {}",
+            file.report.format.name(),
+            format_size(file.report.bytes)
+        ))
+    }
+
+    fn close_output(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_output();
         if let Some(window) = self.preview.take() {
             let _ = window.update(cx, |_, w, _| w.remove_window());
         }
     }
 
-    fn invalidate_gif(&mut self) {
+    fn invalidate_output(&mut self) {
         // 保存对话框打开期间，已经提交的保存请求仍持有它自己的快照。
-        if let Some(job) = self.gif.take()
+        if let Some(job) = self.output.take()
             && !matches!(
                 self.operation,
                 Operation::ChoosingPath | Operation::Exporting(_)
@@ -516,18 +603,23 @@ impl Recorder {
         }
     }
 
-    fn refresh_gif(&mut self, cx: &mut Context<Self>) {
+    fn refresh_output(&mut self, cx: &mut Context<Self>) {
         if self.operation.recording() {
             return;
         }
         if self.film.is_empty() {
-            self.close_gif(cx);
+            self.close_output(cx);
             return;
         }
-        if self.gif.as_ref().is_some_and(|job| job.matches(&self.cfg)) {
+        if self
+            .output
+            .as_ref()
+            .is_some_and(|job| job.matches(&self.cfg))
+        {
             return;
         }
-        self.invalidate_gif();
+        self.invalidate_output();
+        self.status.clear();
         let cfg = self.cfg.clone();
         let film = self.film.clone();
         let progress = Arc::new(Progress::default());
@@ -537,12 +629,12 @@ impl Recorder {
         let task = cx
             .background_executor()
             .spawn(async move {
-                GifFile::prepare(&film, &settings, &worker, &cache)
+                EncodedFile::prepare(&film, &settings, &worker, &cache)
                     .map(Arc::new)
                     .map_err(|e| format!("{e:#}"))
             })
             .shared();
-        self.gif = Some(GifJob {
+        self.output = Some(OutputJob {
             cfg,
             progress: progress.clone(),
             task: task.clone(),
@@ -551,24 +643,27 @@ impl Recorder {
             let result = task.await;
             let _ = this.update(cx, |s, cx| {
                 if !s
-                    .gif
+                    .output
                     .as_ref()
                     .is_some_and(|job| Arc::ptr_eq(&job.progress, &progress))
                 {
                     return;
                 }
-                if s.operation.idle() {
+                if s.status.is_empty() {
                     s.status = match result {
                         Ok(file) => format!(
-                            "{} {} · {:.2} s · {}",
+                            "{} {} · {:.2} s",
                             file.report.stats.len(),
                             tr("帧", "frames"),
-                            s.film.iter().map(|f| f.ms).sum::<u64>() as f64 / 1000.,
-                            format_size(file.report.bytes)
+                            s.film.iter().map(|f| f.ms).sum::<u64>() as f64 / 1000.
                         ),
                         Err(_) if progress.cancel.load(Relaxed) => tr("已取消", "Canceled").into(),
                         Err(err) => {
-                            format!("{}: {err}", tr("GIF 生成失败", "GIF preparation failed"))
+                            format!(
+                                "{} {}: {err}",
+                                Output::from(s.cfg.default_format).name(),
+                                tr("生成失败", "preparation failed")
+                            )
                         }
                     };
                 }
@@ -589,10 +684,10 @@ impl Recorder {
                 if self.operation.recording() {
                     Handle::new(w).exclude(true);
                     p.pause(w, cx);
-                } else if let Some(job) = &self.gif {
+                } else if let Some(job) = &self.output {
                     p.load(
                         job.task.clone(),
-                        job.cfg.gif.size(frames::dimensions(&self.film)),
+                        job.cfg.output_size(frames::dimensions(&self.film)),
                         w,
                         cx,
                     );
@@ -615,10 +710,10 @@ impl Recorder {
         {
             return;
         }
-        let Some(job) = &self.gif else {
+        let Some(job) = &self.output else {
             return;
         };
-        let size = job.cfg.gif.size(frames::dimensions(&self.film));
+        let size = job.cfg.output_size(frames::dimensions(&self.film));
         self.opening_preview = true;
         let window = ui::preview(size, w, cx);
         cx.spawn(async move |this, cx| {
@@ -643,8 +738,8 @@ impl Recorder {
     }
 
     fn show_profile(&mut self, cx: &mut Context<Self>) {
-        self.refresh_gif(cx);
-        let Some(job) = &self.gif else { return };
+        self.refresh_output(cx);
+        let Some(job) = &self.output else { return };
         if let Some(Ok(file)) = job.task.peek() {
             ui::profile(file.report.clone(), cx);
             return;
@@ -683,13 +778,14 @@ impl Recorder {
                 chrono::Local::now().format("%Y-%m-%d %H-%M-%S")
             ));
         let cfg = self.cfg.clone();
-        if out == Output::Gif {
-            self.refresh_gif(cx);
+        let is_default = out == Output::from(cfg.default_format);
+        if is_default {
+            self.refresh_output(cx);
         }
         let cached = self
-            .gif
+            .output
             .as_ref()
-            .filter(|_| out == Output::Gif)
+            .filter(|_| is_default)
             .map(|job| (job.task.clone(), job.progress.clone()));
         let film = if cached.is_none() {
             self.film.clone()
@@ -747,7 +843,7 @@ impl Recorder {
                 }
             } else {
                 cx.background_spawn(async move {
-                    encode::export_video(&path, out, &film, &cfg, &progress)
+                    encode::export_once(&path, out, &film, &cfg, &progress)
                 })
                 .await
             };
@@ -757,9 +853,9 @@ impl Recorder {
                 s.operation = Operation::Idle;
                 match result {
                     Ok(report) => {
-                        s.status = format!("{} · {:.3} s", format_size(report.bytes), time);
+                        s.status = format!("{} · {:.3} s", out.name(), time);
                         if ready {
-                            s.status += tr(" · 复用 GIF", " · Cached GIF");
+                            s.status += tr(" · 复用缓存", " · Cached");
                         } else if out == Output::Gif {
                             s.status += &format!(
                                 " · {} {}/{}",
@@ -793,10 +889,10 @@ impl Recorder {
             return;
         }
         match command {
-            Command::New => self.confirm_discard(true, w, cx, move |s, _, cx| {
+            Command::New => self.confirm_discard(DiscardReason::New, w, cx, move |s, _, cx| {
                 s.film.clear();
                 s.cache = FrameCache::default();
-                s.refresh_gif(cx);
+                s.refresh_output(cx);
                 s.status.clear();
                 s.dirty = false;
                 if shift {
@@ -805,9 +901,23 @@ impl Recorder {
                 }
             }),
             Command::Open => self.open(None, w, cx),
-            Command::Rate(i) => self.cfg.rate = i,
+            Command::Rate(i) => {
+                let previous = self.cfg.webp_fps();
+                self.cfg.rate = i;
+                if self.cfg.default_format == DefaultFormat::Webp && self.cfg.webp_fps() != previous
+                {
+                    self.refresh_output(cx);
+                }
+            }
             Command::Select => self.select(w, cx),
-            Command::FullScreen => self.full = !self.full,
+            Command::RestoreRegion => {
+                // 还原尺寸在事件结束后执行，此时不能把面板尺寸当成录制区域写入配置。
+                self.set_mode(CaptureMode::Region, cx);
+                return;
+            }
+            Command::FullScreen => self.set_mode(CaptureMode::FullScreen, cx),
+            Command::PickWindow => self.pick_window(w, cx),
+            Command::SelectWindow(target) => self.set_mode(CaptureMode::Window(target), cx),
             Command::Cursor => self.cfg.cursor = !self.cfg.cursor,
             Command::Disk => {
                 self.cfg.disk = !self.cfg.disk;
@@ -835,25 +945,21 @@ impl Recorder {
                 }
             }
             Command::Remember => self.cfg.remember = !self.cfg.remember,
-            Command::RestoreConfirmation => self.cfg.skip_new_confirmation = false,
-            Command::Settings | Command::Palette(Mode::Custom) => ui::settings(
-                cx.weak_entity(),
-                &self.cfg,
-                self.hwnd.area(),
-                command != Command::Settings,
-                cx,
-            ),
-            Command::Palette(mode) => {
-                if mode != self.cfg.mode {
-                    self.cache = FrameCache::default();
-                }
-                self.cfg.mode = mode;
-                self.save(Output::Gif, w, cx);
-            }
+            Command::RestoreNewConfirmation => self.cfg.skip_new_confirmation = false,
+            Command::RestoreExitConfirmation => self.cfg.skip_exit_confirmation = false,
+            Command::Settings => ui::settings(cx.weak_entity(), &self.cfg, self.region_area(), cx),
             Command::Preview => {
-                self.refresh_gif(cx);
+                self.refresh_output(cx);
                 self.show_preview(w, cx);
             }
+            Command::SetDefaultFormat(format) => {
+                if self.cfg.default_format != format {
+                    self.cfg.default_format = format;
+                    self.cache = FrameCache::default();
+                    self.refresh_output(cx);
+                }
+            }
+            Command::SaveDefault => self.save(self.cfg.default_format.into(), w, cx),
             Command::Save(out) => self.save(out, w, cx),
             Command::Profile => self.show_profile(cx),
         }

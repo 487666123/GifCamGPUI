@@ -11,6 +11,26 @@ pub(super) struct Indexed {
 }
 
 impl Indexed {
+    // 最近邻只复制像素，直接放大调色后的索引，避免对重复颜色再次量化。
+    pub(super) fn upscale(&mut self, from: (u32, u32), to: (u32, u32)) {
+        let (sw, sh) = (from.0 as usize, from.1 as usize);
+        let (w, h) = (to.0 as usize, to.1 as usize);
+        let nearest = |i: usize, src: usize, dst: usize| (2 * i + 1) * src / (2 * dst);
+        let columns: Vec<_> = (0..w).map(|x| nearest(x, sw, w)).collect();
+        let mut pixels = Vec::with_capacity(w * h);
+        for y in 0..h {
+            let start = nearest(y, sh, h) * sw;
+            let row = &self.pixels[start..start + sw];
+            pixels.extend(columns.iter().map(|&x| row[x]));
+        }
+        self.visible = if self.transparent() {
+            pixels.iter().filter(|&&index| index != 0).count()
+        } else {
+            pixels.len()
+        };
+        self.pixels = pixels;
+    }
+
     fn transparent(&self) -> bool {
         self.visible < self.pixels.len()
     }

@@ -1,9 +1,10 @@
 mod gif;
 mod video;
+mod webp;
 
 use crate::{
     frames::{Shot, dimensions},
-    settings::Settings,
+    settings::{DefaultFormat, Settings},
 };
 use anyhow::{Context, Result, ensure};
 pub use gif::{FrameCache, PreEncoder};
@@ -17,15 +18,34 @@ use std::{
     },
 };
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Default)]
 pub enum Output {
+    #[default]
     Gif,
     Avi,
     Mp4,
     Webp,
 }
 
+impl From<DefaultFormat> for Output {
+    fn from(format: DefaultFormat) -> Self {
+        match format {
+            DefaultFormat::Gif => Self::Gif,
+            DefaultFormat::Webp => Self::Webp,
+        }
+    }
+}
+
 impl Output {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Gif => "GIF",
+            Self::Webp => "WebP",
+            Self::Avi => "AVI",
+            Self::Mp4 => "MP4",
+        }
+    }
+
     pub fn ext(self) -> &'static str {
         match self {
             Self::Avi => "avi",
@@ -36,6 +56,7 @@ impl Output {
     }
 }
 
+#[derive(Default)]
 pub struct Stat {
     pub bytes: u64,
     pub colors: usize,
@@ -45,6 +66,7 @@ pub struct Stat {
 
 #[derive(Default)]
 pub struct Report {
+    pub format: Output,
     pub selected: usize,
     pub bytes: u64,
     pub cached: usize,
@@ -69,39 +91,67 @@ impl Progress {
 }
 
 // 预览和保存共用最终文件，最后一个使用者释放时自动清理。
-pub struct GifFile {
+pub struct EncodedFile {
     pub path: tempfile::TempPath,
     pub report: Arc<Report>,
 }
 
-impl GifFile {
+impl EncodedFile {
     pub fn prepare(
         film: &[Shot],
         cfg: &Settings,
         progress: &Progress,
         cache: &FrameCache,
     ) -> Result<Self> {
-        validate(film, progress)?;
         let tmp = tempfile::Builder::new().prefix(".gifcam-").tempfile()?;
-        let mut report = gif::write(tmp.as_file(), film, cfg, progress, cache)?;
+        Self::encode(tmp, cfg.default_format.into(), film, cfg, progress, cache)
+    }
+
+    fn encode(
+        tmp: tempfile::NamedTempFile,
+        out: Output,
+        film: &[Shot],
+        cfg: &Settings,
+        progress: &Progress,
+        cache: &FrameCache,
+    ) -> Result<Self> {
+        validate(film, progress)?;
+        let (path, mut report) = if out == Output::Gif {
+            let report = gif::write(tmp.as_file(), film, cfg, progress, cache)?;
+            (tmp.into_temp_path(), report)
+        } else {
+            // 在 FFmpeg 接管临时文件前释放 Windows 文件句柄。
+            let path = tmp.into_temp_path();
+            video::write(&path, out.ext(), film, cfg, progress)?;
+            let mut report = Report {
+                format: out,
+                ..Default::default()
+            };
+            if out == Output::Webp {
+                report.stats = webp::stats(&path, progress)?;
+            }
+            (path, report)
+        };
         progress.check()?;
-        report.bytes = tmp.as_file().metadata()?.len();
+        report.bytes = std::fs::metadata(&path)?.len();
         ensure!(
-            !report.stats.is_empty() && report.bytes > 0,
+            report.bytes > 0
+                && (!matches!(out, Output::Gif | Output::Webp) || !report.stats.is_empty()),
             "{}",
             crate::tr("编码结果为空", "Empty output")
         );
         Ok(Self {
-            path: tmp.into_temp_path(),
+            path,
             report: Arc::new(report),
         })
     }
 
     pub fn save(&self, path: &Path, progress: &Progress) -> Result<Arc<Report>> {
         // 在目标目录写完再替换，取消和写入失败都不会破坏已有文件。
-        let mut dest = tempfile::Builder::new()
-            .prefix(".gifcam-")
-            .tempfile_in(path.parent().context("GIF")?)?;
+        let mut dest = tempfile::Builder::new().prefix(".gifcam-").tempfile_in(
+            path.parent()
+                .context(crate::tr("无效路径", "Invalid path"))?,
+        )?;
         let mut source = File::open(&self.path)?;
         let mut buf = vec![0; 1024 * 1024];
         let mut bytes = 0;
@@ -117,7 +167,7 @@ impl GifFile {
         ensure!(
             bytes == self.report.bytes,
             "{}",
-            crate::tr("GIF 缓存不完整", "Incomplete GIF cache")
+            crate::tr("导出缓存不完整", "Incomplete export cache")
         );
         dest.flush()?;
         progress.check()?;
@@ -126,31 +176,23 @@ impl GifFile {
     }
 }
 
-pub fn export_video(
+pub fn export_once(
     path: &Path,
     out: Output,
     film: &[Shot],
     cfg: &Settings,
     progress: &Progress,
 ) -> Result<Arc<Report>> {
-    validate(film, progress)?;
     let dir = path
         .parent()
         .context(crate::tr("无效路径", "Invalid path"))?;
-    // 在 FFmpeg 接管文件前释放 Windows 文件句柄。
     let draft = tempfile::Builder::new()
         .prefix(".gifcam-")
-        .tempfile_in(dir)?
-        .into_temp_path();
-    video::write(&draft, out.ext(), film, cfg, progress)?;
+        .tempfile_in(dir)?;
+    let file = EncodedFile::encode(draft, out, film, cfg, progress, &FrameCache::default())?;
     progress.check()?;
-    let bytes = std::fs::metadata(&draft)?.len();
-    ensure!(bytes > 0, "{}", crate::tr("编码结果为空", "Empty output"));
-    draft.persist(path)?;
-    Ok(Arc::new(Report {
-        bytes,
-        ..Default::default()
-    }))
+    file.path.persist(path)?;
+    Ok(file.report)
 }
 
 fn validate(film: &[Shot], progress: &Progress) -> Result<()> {

@@ -59,6 +59,90 @@ pub struct WindowShape {
 #[derive(Clone, Copy)]
 pub struct Handle(isize);
 
+#[derive(Clone, Copy, PartialEq)]
+pub struct TargetWindow {
+    hwnd: isize,
+    pid: u32,
+}
+
+pub type MenuEntry<T> = (Option<T>, String, bool);
+
+pub struct Submenu<T> {
+    pub parent: T,
+    pub items: Vec<MenuEntry<T>>,
+}
+
+impl TargetWindow {
+    pub fn hwnd(self) -> windows::Win32::Foundation::HWND {
+        windows::Win32::Foundation::HWND(self.hwnd as _)
+    }
+
+    pub fn available(self) -> bool {
+        let raw = self.hwnd as HWND;
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(raw, &mut pid);
+            pid == self.pid && IsWindowVisible(raw) != 0 && IsIconic(raw) == 0
+        }
+    }
+
+    pub fn title(self) -> String {
+        let mut text = [0u16; 256];
+        let n = unsafe { GetWindowTextW(self.hwnd as HWND, text.as_mut_ptr(), text.len() as i32) };
+        String::from_utf16_lossy(&text[..n.max(0) as usize])
+    }
+
+    pub fn bounds(self) -> Area {
+        use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+        let mut r = RECT::default();
+        unsafe {
+            if DwmGetWindowAttribute(
+                self.hwnd(),
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&raw mut r).cast(),
+                size_of::<RECT>() as u32,
+            )
+            .is_ok()
+            {
+                return Area::rect(r);
+            }
+        }
+        Handle(self.hwnd).outer()
+    }
+}
+
+unsafe extern "system" fn list_window(hwnd: HWND, data: LPARAM) -> i32 {
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        let target = TargetWindow {
+            hwnd: hwnd as isize,
+            pid,
+        };
+        if pid == 0
+            || pid == std::process::id()
+            || !target.available()
+            || hwnd == GetShellWindow()
+            || GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW != 0
+        {
+            return 1;
+        }
+        let mut hidden = 0u32;
+        let _ = DwmGetWindowAttribute(
+            target.hwnd(),
+            DWMWA_CLOAKED,
+            (&raw mut hidden).cast(),
+            size_of::<u32>() as u32,
+        );
+        if hidden == 0 && GetWindowTextLengthW(hwnd) != 0 {
+            let windows = &mut *(data as *mut Vec<TargetWindow>);
+            windows.push(target);
+        }
+    }
+    1
+}
+
 pub enum DiscardChoice {
     Cancel,
     Discard,
@@ -150,6 +234,52 @@ impl Handle {
         self.client()
             .capture(unsafe { GetDpiForWindow(self.raw()) } as f32 / 96.)
     }
+    pub fn window_list() -> Vec<(TargetWindow, String)> {
+        let mut windows = Vec::<TargetWindow>::new();
+        unsafe {
+            EnumWindows(Some(list_window), (&raw mut windows) as LPARAM);
+        }
+        windows
+            .into_iter()
+            .filter_map(|target| {
+                let title: String = target.title().chars().take(80).collect();
+                (!title.trim().is_empty()).then(|| {
+                    (
+                        target,
+                        title.replace('&', "&&").replace(['\t', '\r', '\n'], " "),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    // 切换到紧凑面板时保持当前显示器，不把面板尺寸写回区域录制配置。
+    pub fn panel(self, compact: bool) {
+        unsafe {
+            let hwnd = self.raw();
+            SetWindowSubclass(hwnd, Some(resize_edges), 1, compact as usize);
+            if !compact {
+                return;
+            }
+            if IsZoomed(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            let outer = self.outer();
+            let client = self.client();
+            let scale = GetDpiForWindow(hwnd) as f32 / 96.;
+            let w = (480. * scale).round() as i32 + outer.w - client.w;
+            let h = (140. * scale).round() as i32 + outer.h - client.h;
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info);
+            let work = info.rcWork;
+            let x = outer.x.min(work.right - w).max(work.left);
+            let y = outer.y.min(work.bottom - h).max(work.top);
+            SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+        }
+    }
     pub fn shape(self, last: &mut Option<WindowShape>, recording_window: bool) {
         if self.minimized() {
             return;
@@ -211,9 +341,24 @@ impl Handle {
             self.fit(Area { x, y, w, h });
         }
     }
-    pub fn menu<T: Copy>(self, items: &[(Option<T>, String, bool)], anchor: f32) -> Option<T> {
-        let a = self.area();
+    pub fn menu<T: Copy + PartialEq>(
+        self,
+        items: &[MenuEntry<T>],
+        anchor: Option<f32>,
+        radio: Option<T>,
+        submenu: Option<&Submenu<T>>,
+    ) -> Option<T> {
         let scale = unsafe { GetDpiForWindow(self.raw()) } as f32 / 96.;
+        let (x, y) = if let Some(offset) = anchor {
+            let a = self.area();
+            (
+                a.x + a.w + (8. * scale).round() as i32,
+                a.y + (offset * scale).round() as i32,
+            )
+        } else {
+            let client = self.client();
+            (client.x + (8. * scale).round() as i32, client.y + client.h)
+        };
         let entries = items.iter().map(|(command, label, checked)| {
             let flags = if command.is_none() {
                 MF_SEPARATOR
@@ -224,12 +369,22 @@ impl Handle {
             };
             (label.as_str(), flags)
         });
+        let child = submenu.and_then(|menu| {
+            let pos = items.iter().position(|item| item.0 == Some(menu.parent))?;
+            Some((pos, menu.items.as_slice()))
+        });
         let index = self.track_menu(
             entries,
-            a.x + a.w + (8. * scale).round() as i32,
-            a.y + (anchor * scale).round() as i32,
+            radio.and_then(|selected| items.iter().position(|item| item.0 == Some(selected))),
+            child,
+            x,
+            y,
         )?;
-        items.get(index)?.0
+        if index < items.len() {
+            items[index].0
+        } else {
+            submenu?.items.get(index - items.len())?.0
+        }
     }
 
     pub fn input_menu(
@@ -249,8 +404,10 @@ impl Handle {
                 if *disabled { MF_GRAYED } else { MF_STRING },
             ),
         });
-        let index = self.track_menu(
+        let index = self.track_menu::<()>(
             entries,
+            None,
+            None,
             client.x + (f32::from(pos.x) * scale).round() as i32,
             client.y + (f32::from(pos.y) * scale).round() as i32,
         )?;
@@ -264,9 +421,11 @@ impl Handle {
         }
     }
 
-    fn track_menu<'a>(
+    fn track_menu<'a, T>(
         self,
-        entries: impl Iterator<Item = (&'a str, u32)>,
+        entries: impl ExactSizeIterator<Item = (&'a str, u32)>,
+        radio: Option<usize>,
+        submenu: Option<(usize, &[MenuEntry<T>])>,
         x: i32,
         y: i32,
     ) -> Option<usize> {
@@ -275,9 +434,47 @@ impl Handle {
             if m.is_null() {
                 return None;
             }
+            let count = entries.len();
             for (index, (label, flags)) in entries.enumerate() {
+                if let Some((pos, options)) = submenu
+                    && index == pos
+                {
+                    // 子菜单与主菜单共用一组命令编号，由系统负责展开位置和取消操作。
+                    let child = CreatePopupMenu();
+                    if child.is_null() {
+                        DestroyMenu(m);
+                        return None;
+                    }
+                    if options.is_empty() {
+                        AppendMenuW(
+                            child,
+                            MF_GRAYED,
+                            0,
+                            wide(crate::tr("没有可录制的窗口", "No windows available")).as_ptr(),
+                        );
+                    }
+                    for (i, (_, title, selected)) in options.iter().enumerate() {
+                        let id = count + i + 1;
+                        AppendMenuW(child, MF_STRING, id, wide(title).as_ptr());
+                        if *selected {
+                            let id = id as u32;
+                            CheckMenuRadioItem(child, id, id, id, MF_BYCOMMAND);
+                        }
+                    }
+                    if AppendMenuW(m, MF_POPUP, child as usize, wide(label).as_ptr()) == 0 {
+                        DestroyMenu(child);
+                        DestroyMenu(m);
+                        return None;
+                    }
+                    continue;
+                }
                 // Win32 保留 0 表示取消，命令编号只在弹出菜单期间使用。
                 AppendMenuW(m, flags, index + 1, wide(label).as_ptr());
+            }
+            // 菜单每次重新创建，只给当前选中的项设置系统单选圆点。
+            if let Some(index) = radio {
+                let pos = index as u32;
+                CheckMenuRadioItem(m, pos, pos, pos, MF_BYPOSITION);
             }
             let result = TrackPopupMenuEx(
                 m,
@@ -324,7 +521,7 @@ impl Handle {
             }
         }
     }
-    pub fn confirm_discard(self, new_recording: bool) -> DiscardChoice {
+    pub fn confirm_discard(self, show_reminder: bool) -> DiscardChoice {
         use crate::tr;
         use windows_sys::Win32::UI::Controls::{
             TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TD_WARNING_ICON,
@@ -362,7 +559,7 @@ impl Handle {
             nDefaultButton: IDOK,
             ..Default::default()
         };
-        if new_recording {
+        if show_reminder {
             config.pfCallback = Some(reminder_callback);
             config.lpCallbackData = (&raw mut reminder) as isize;
         }
@@ -517,11 +714,23 @@ unsafe extern "system" fn resize_edges(
     wp: WPARAM,
     lp: LPARAM,
     id: usize,
-    _: usize,
+    compact: usize,
 ) -> LRESULT {
     unsafe {
         if msg == WM_NCDESTROY {
             RemoveWindowSubclass(hwnd, Some(resize_edges), id);
+        } else if compact != 0 {
+            if msg == WM_SYSCOMMAND && matches!((wp as u32) & 0xfff0, SC_SIZE | SC_MAXIMIZE) {
+                return 0;
+            }
+            if msg == WM_NCHITTEST {
+                let hit = DefSubclassProc(hwnd, msg, wp, lp);
+                return if (HTLEFT..=HTBOTTOMRIGHT).contains(&(hit as u32)) {
+                    HTCLIENT as LRESULT
+                } else {
+                    hit
+                };
+            }
         } else if msg == WM_NCHITTEST && IsZoomed(hwnd) == 0 {
             let mut p = POINT {
                 x: lp as i16 as i32,

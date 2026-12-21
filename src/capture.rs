@@ -1,7 +1,9 @@
+mod window;
+
 use crate::{
     encode,
     frames::{Film, Shot, memory},
-    native::{Area, Handle},
+    native::{Area, Handle, TargetWindow},
     settings::Settings,
 };
 use anyhow::{Context, Result, ensure};
@@ -17,6 +19,13 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{Graphics::Gdi::*, UI::WindowsAndMessaging::*};
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum CaptureMode {
+    Region,
+    FullScreen,
+    Window(TargetWindow),
+}
 
 // 直接让 GDI 写入自顶向下的 DIB，尺寸不变时复用设备上下文与位图。
 #[derive(Default)]
@@ -178,7 +187,7 @@ pub struct Recording {
 impl Recording {
     pub fn start(
         hwnd: Handle,
-        full: bool,
+        mode: CaptureMode,
         cfg: Settings,
         mut film: Film,
         cache: encode::FrameCache,
@@ -187,12 +196,11 @@ impl Recording {
         let (tx, result) = mpsc::channel();
         let count = Arc::new(AtomicUsize::new(film.len()));
         let meter = count.clone();
-        let screen = full.then(|| hwnd.screen());
         let started = Instant::now();
         thread::Builder::new()
             .name("capture".into())
             .spawn(move || {
-                let res = record(hwnd, screen, &cfg, &mut film, &meter, rx, cache);
+                let res = record(hwnd, mode, &cfg, &mut film, &meter, rx, cache);
                 let _ = tx.send((film, res));
             })?;
         Ok(Self {
@@ -209,7 +217,7 @@ impl Recording {
 
 fn record(
     hwnd: Handle,
-    screen: Option<Area>,
+    mode: CaptureMode,
     cfg: &Settings,
     film: &mut Film,
     count: &AtomicUsize,
@@ -218,25 +226,65 @@ fn record(
 ) -> Result<()> {
     let period = Duration::from_secs_f64(1. / cfg.fps[cfg.rate] as f64);
     let mut surface = Surface::default();
+    let screen = (mode == CaptureMode::FullScreen).then(|| hwnd.screen());
+    let mut window = match mode {
+        CaptureMode::Window(target) => Some((
+            target,
+            window::WindowCapture::start(target, cfg.cursor)
+                .context(crate::tr("无法启动窗口录制", "Cannot start window capture"))?,
+        )),
+        _ => None,
+    };
     let mut encoder = encode::PreEncoder::new(film, cache.clone());
     let mut used = memory(film);
     let mut previous = film.last().map(Shot::pixels).transpose()?;
     let mut next = Instant::now();
     let mut last = next;
+    let mut received = false;
     let mut base = film.last().map_or(0, |f| f.ms);
     loop {
-        if hwnd.minimized() && screen.is_none() {
+        if hwnd.minimized() && mode == CaptureMode::Region {
             break;
         }
-        let a = screen.unwrap_or_else(|| hwnd.area());
         let now = Instant::now();
-        let buf = surface.grab(a, cfg.cursor)?;
+        let (w, h, buf) = if let Some((target, capture)) = &mut window {
+            if !target.available() {
+                break;
+            }
+            let Some(sample) = capture.grab()? else {
+                ensure!(
+                    received || last.elapsed() < Duration::from_secs(5),
+                    "{}",
+                    crate::tr(
+                        "未收到窗口画面，请还原或重新选择窗口。",
+                        "No frames received. Restore or reselect the window."
+                    )
+                );
+                if !matches!(
+                    rx.recv_timeout(if received {
+                        period
+                    } else {
+                        Duration::from_millis(5)
+                    }),
+                    Err(RecvTimeoutError::Timeout)
+                ) {
+                    break;
+                }
+                next = Instant::now();
+                continue;
+            };
+            sample
+        } else {
+            let a = screen.unwrap_or_else(|| hwnd.area());
+            (a.w, a.h, surface.grab(a, cfg.cursor)?)
+        };
+        received = true;
         if let Some(s) = film.last_mut() {
             s.ms = base + now.duration_since(last).as_millis() as u64;
         }
         if !previous
             .as_ref()
-            .is_some_and(|p| p.width() == a.w as u32 && p.as_raw() == buf)
+            .is_some_and(|p| p.width() == w as u32 && p.as_raw() == buf)
         {
             used += buf.len();
             cache.resize(cfg, used);
@@ -249,7 +297,7 @@ fn record(
                     "Recording stopped at the frame memory limit. Save now or switch to disk storage to continue."
                 )
             );
-            let image = RgbaImage::from_raw(a.w as u32, a.h as u32, buf.to_vec())
+            let image = RgbaImage::from_raw(w as u32, h as u32, buf.to_vec())
                 .context(crate::tr("像素大小不匹配", "Pixel buffer size mismatch"))?;
             let image = Arc::new(image);
             let shot = Shot::new(image.clone(), period.as_millis() as u64, cfg.disk, false)?;
@@ -270,7 +318,7 @@ fn record(
             _ => break,
         }
     }
-    if let Some(s) = film.last_mut() {
+    if received && let Some(s) = film.last_mut() {
         s.ms = base + last.elapsed().as_millis().max(10) as u64;
     }
     encoder.warm(film, cfg);

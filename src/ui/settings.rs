@@ -3,7 +3,7 @@ use crate::{
     Recorder,
     icons::{self, Icon},
     native::{Area, Handle, WindowShape},
-    settings::{GifSettings, Mode, ScaleFilter, Settings},
+    settings::{GifSettings, Mode, ScaleFilter, Settings, WebpSettings},
     tr,
 };
 use gpui::{prelude::*, *};
@@ -21,12 +21,22 @@ struct Customize {
     _keys: Subscription,
     inputs: BTreeMap<Field, Entity<InputState>>,
     active: Option<Field>,
-    gif_tab: bool,
+    page: Page,
     mode: Mode,
     filter: ScaleFilter,
-    filter_focus: FocusHandle,
-    filter_menu: Option<usize>,
+    lossless: bool,
+    dropdown_focus: [FocusHandle; 3],
+    menu: Option<(Dropdown, usize)>,
 }
+
+const MODES: [(Mode, &str, &str); 6] = [
+    (Mode::Quantize, "自适应调色", "Adaptive"),
+    (Mode::Nearest, "最近色", "Nearest color"),
+    (Mode::Fixed, "固定调色板", "Fixed palette"),
+    (Mode::Gray, "灰度", "Grayscale"),
+    (Mode::Mono, "黑白", "Monochrome"),
+    (Mode::Windows, "Windows 调色", "Windows palette"),
+];
 
 const FILTERS: [ScaleFilter; 4] = [
     ScaleFilter::Nearest,
@@ -45,19 +55,87 @@ enum Field {
     Memory,
     Colors,
     Scale,
+    Upscale,
     Fps,
+    WebpQuality,
+    WebpCompression,
+    WebpScale,
+    WebpFps,
 }
 
 const PRESETS: [Field; 3] = [Field::F1, Field::F2, Field::F3];
-const RECORD_ORDER: [Field; 6] = [
-    Field::F1,
-    Field::F2,
-    Field::F3,
-    Field::Width,
-    Field::Height,
-    Field::Memory,
-];
-const GIF_ORDER: [Field; 3] = [Field::Scale, Field::Fps, Field::Colors];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Dropdown {
+    Palette,
+    Filter,
+    WebpMode,
+}
+
+impl Dropdown {
+    fn len(self) -> usize {
+        match self {
+            Self::Palette => MODES.len(),
+            Self::Filter => FILTERS.len(),
+            Self::WebpMode => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Control {
+    Number(Field),
+    Select(Dropdown),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    General,
+    Gif,
+    Webp,
+}
+
+impl Page {
+    const ALL: [Self; 3] = [Self::General, Self::Gif, Self::Webp];
+
+    // 控件顺序同时用于键盘导航、初始化和按页恢复默认值。
+    fn controls(self) -> &'static [Control] {
+        use Control::{Number, Select};
+        use Field::*;
+        match self {
+            Self::General => &[
+                Number(F1),
+                Number(F2),
+                Number(F3),
+                Number(Width),
+                Number(Height),
+                Number(Memory),
+            ],
+            Self::Gif => &[
+                Select(Dropdown::Palette),
+                Number(Colors),
+                Number(Scale),
+                Select(Dropdown::Filter),
+                Number(Upscale),
+                Number(Fps),
+            ],
+            Self::Webp => &[
+                Select(Dropdown::WebpMode),
+                Number(WebpQuality),
+                Number(WebpCompression),
+                Number(WebpScale),
+                Number(WebpFps),
+            ],
+        }
+    }
+
+    fn fields(self) -> impl Iterator<Item = Field> {
+        self.controls().iter().filter_map(|c| match c {
+            Control::Number(i) => Some(*i),
+            Control::Select(_) => None,
+        })
+    }
+}
 const ACCENT: u32 = 0xd72550;
 const INK: u32 = 0x1d293b;
 const MUTED: u32 = 0x617086;
@@ -115,8 +193,11 @@ impl Field {
             Self::Width => ("宽度", "Width", 64, 16384),
             Self::Height => ("高度", "Height", 64, 16384),
             Self::Colors => ("颜色上限", "Max colors", 2, 256),
-            Self::Scale => ("导出缩放", "Scale", 10, 100),
-            Self::Fps => ("帧率上限", "FPS limit", 0, 100),
+            Self::Scale | Self::WebpScale => ("导出缩放", "Scale", 10, 100),
+            Self::Upscale => ("最近邻放大", "Upscale (nearest)", 100, 1000),
+            Self::Fps | Self::WebpFps => ("帧率上限", "FPS limit", 0, 100),
+            Self::WebpQuality => ("图像质量", "Quality", 0, 100),
+            Self::WebpCompression => ("压缩等级", "Compression level", 0, 6),
         }
     }
 
@@ -128,24 +209,20 @@ impl Field {
             Self::Width => width,
             Self::Height => height,
             Self::Memory => cfg.limit_mb as u32,
-            Self::Colors => cfg.mode.color_limit(cfg.colors) as u32,
+            Self::Colors => cfg.gif.colors as u32,
             Self::Scale => cfg.gif.scale,
+            Self::Upscale => cfg.gif.upscale,
             Self::Fps => cfg.gif.fps,
+            Self::WebpQuality => cfg.webp.quality,
+            Self::WebpCompression => cfg.webp.compression,
+            Self::WebpScale => cfg.webp.scale,
+            Self::WebpFps => cfg.webp.fps,
         }
     }
 }
 
-pub fn settings(
-    owner: WeakEntity<Recorder>,
-    cfg: &Settings,
-    a: Area,
-    custom_colors: bool,
-    cx: &mut App,
-) {
-    let mut cfg = cfg.clone();
-    if custom_colors {
-        cfg.mode = Mode::Custom;
-    }
+pub fn settings(owner: WeakEntity<Recorder>, cfg: &Settings, a: Area, cx: &mut App) {
+    let cfg = cfg.clone();
     cx.open_window(dialog(cx, 480., 546.), move |w, cx| {
         Handle::new(w).setup();
         w.set_window_title(tr("GifCam GPUI · 设置", "GifCam GPUI · Settings"));
@@ -160,9 +237,9 @@ pub fn settings(
                     listener(event, w, cx);
                 }
             });
-            let inputs: BTreeMap<_, _> = RECORD_ORDER
+            let inputs: BTreeMap<_, _> = Page::ALL
                 .into_iter()
-                .chain(GIF_ORDER)
+                .flat_map(Page::fields)
                 .map(|i| {
                     let value = i.initial(&cfg, a.w.max(64) as u32, a.h.max(64) as u32);
                     let input = cx.new(|cx| {
@@ -183,7 +260,6 @@ pub fn settings(
                     });
                     cx.subscribe(&input, move |s, _, event: &InputEvent, cx| {
                         match event {
-                            InputEvent::Change if i == Field::Colors => s.mode = Mode::Custom,
                             InputEvent::Focus => s.active = Some(i),
                             InputEvent::Blur if s.active == Some(i) => s.active = None,
                             _ => {}
@@ -194,11 +270,8 @@ pub fn settings(
                     (i, input)
                 })
                 .collect();
-            if custom_colors {
-                inputs[&Field::Colors].update(cx, |input, cx| input.focus(w, cx));
-            }
             cx.observe_window_activation(w, |s, w, cx| {
-                if !w.is_window_active() && s.filter_menu.take().is_some() {
+                if !w.is_window_active() && s.menu.take().is_some() {
                     cx.notify();
                 }
             })
@@ -211,11 +284,12 @@ pub fn settings(
                 _keys: keys,
                 inputs,
                 active: None,
-                gif_tab: custom_colors,
-                mode: cfg.mode,
+                page: Page::General,
+                mode: cfg.gif.mode,
                 filter: cfg.gif.filter,
-                filter_focus: cx.focus_handle(),
-                filter_menu: None,
+                lossless: cfg.webp.lossless,
+                dropdown_focus: std::array::from_fn(|_| cx.focus_handle()),
+                menu: None,
             }
         });
         cx.new(|cx| Root::new(view, w, cx))
@@ -242,6 +316,9 @@ impl Customize {
         self.inputs[&i].read(cx).value().parse().ok()
     }
     fn invalid(&self, i: Field, cx: &App) -> bool {
+        if i == Field::Colors && self.mode.fixed_colors().is_some() {
+            return false;
+        }
         let (_, _, lo, hi) = i.details();
         !self.value(i, cx).is_some_and(|n| (lo..=hi).contains(&n))
     }
@@ -258,9 +335,6 @@ impl Customize {
             cx,
         );
         self.inputs[&i].update(cx, |input, cx| input.focus(w, cx));
-        if i == Field::Colors {
-            self.mode = Mode::Custom;
-        }
         cx.notify();
     }
     fn save(&self, w: &mut Window, cx: &mut Context<Self>) {
@@ -271,30 +345,91 @@ impl Customize {
         let fps = PRESETS.map(number);
         let (width, height) = (number(Field::Width), number(Field::Height));
         let limit = number(Field::Memory);
-        let colors = number(Field::Colors);
+        let colors = self
+            .value(Field::Colors, cx)
+            .filter(|n| (2..=256).contains(n));
         let gif = GifSettings {
+            mode: self.mode,
+            colors: colors.unwrap_or(256) as usize,
             scale: number(Field::Scale),
+            upscale: number(Field::Upscale),
             fps: number(Field::Fps),
             filter: self.filter,
+        };
+        let webp = WebpSettings {
+            quality: number(Field::WebpQuality),
+            compression: number(Field::WebpCompression),
+            scale: number(Field::WebpScale),
+            fps: number(Field::WebpFps),
+            lossless: self.lossless,
         };
         let _ = self.owner.update(cx, |app, cx| {
             let mut cfg = app.cfg.clone();
             cfg.english = self.english;
             cfg.fps = fps;
             cfg.limit_mb = limit as usize;
-            if self.mode == Mode::Custom {
-                cfg.colors = colors as usize;
-            }
-            cfg.mode = self.mode;
             cfg.gif = gif;
+            cfg.webp = webp;
             app.apply_settings(cfg, width as i32, height as i32, cx);
         });
         w.remove_window();
     }
-    fn open_filters(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.filter_focus.focus(w, cx);
-        self.filter_menu = FILTERS.iter().position(|&f| f == self.filter);
+
+    fn selected(&self, kind: Dropdown) -> usize {
+        match kind {
+            Dropdown::Palette => MODES.iter().position(|m| m.0 == self.mode).unwrap(),
+            Dropdown::Filter => FILTERS.iter().position(|&f| f == self.filter).unwrap(),
+            Dropdown::WebpMode => usize::from(self.lossless),
+        }
+    }
+
+    fn open_menu(&mut self, kind: Dropdown, w: &mut Window, cx: &mut Context<Self>) {
+        self.dropdown_focus[kind as usize].focus(w, cx);
+        self.menu = Some((kind, self.selected(kind)));
         cx.notify();
+    }
+
+    fn choose(&mut self, kind: Dropdown, i: usize, cx: &mut Context<Self>) {
+        match kind {
+            Dropdown::Palette => self.mode = MODES[i].0,
+            Dropdown::Filter => self.filter = FILTERS[i],
+            Dropdown::WebpMode => self.lossless = i == 1,
+        }
+        self.menu = None;
+        cx.notify();
+    }
+
+    fn focused(&self, w: &Window) -> Option<Control> {
+        self.page
+            .controls()
+            .iter()
+            .copied()
+            .find(|control| match *control {
+                Control::Number(field) => self.active == Some(field),
+                Control::Select(kind) => self.dropdown_focus[kind as usize].is_focused(w),
+            })
+    }
+
+    fn next_control(&self, reverse: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let order: Vec<_> = self
+            .page
+            .controls()
+            .iter()
+            .copied()
+            .filter(|&c| c != Control::Number(Field::Colors) || self.mode.fixed_colors().is_none())
+            .collect();
+        let current = self.focused(w);
+        let pos = order.iter().position(|&c| Some(c) == current);
+        let len = order.len();
+        let next = if reverse {
+            (pos.unwrap_or(0) + len - 1) % len
+        } else {
+            (pos.unwrap_or(len - 1) + 1) % len
+        };
+        match order[next] {
+            Control::Select(kind) => self.dropdown_focus[kind as usize].focus(w, cx),
+            Control::Number(i) => self.inputs[&i].update(cx, |input, cx| input.focus(w, cx)),
+        }
     }
 
     fn key(&mut self, event: &KeystrokeEvent, w: &mut Window, cx: &mut Context<Self>) {
@@ -303,52 +438,28 @@ impl Customize {
         if mods.control || mods.alt || mods.platform || (mods.shift && key != "tab") {
             return;
         }
-        let on_filter = self.gif_tab && self.filter_focus.is_focused(w);
-        if let Some(i) = self.filter_menu
+        if let Some((kind, i)) = self.menu
             && key != "tab"
         {
             match key {
-                "up" => self.filter_menu = Some((i + FILTERS.len() - 1) % FILTERS.len()),
-                "down" => self.filter_menu = Some((i + 1) % FILTERS.len()),
-                "enter" | "space" => {
-                    self.filter = FILTERS[i];
-                    self.filter_menu = None;
-                }
-                "escape" => self.filter_menu = None,
+                "up" => self.menu = Some((kind, (i + kind.len() - 1) % kind.len())),
+                "down" => self.menu = Some((kind, (i + 1) % kind.len())),
+                "enter" | "space" => self.choose(kind, i, cx),
+                "escape" => self.menu = None,
                 _ => return,
             }
         } else {
-            match key {
-                "enter" | "space" | "up" | "down" if on_filter => self.open_filters(w, cx),
-                "escape" => w.remove_window(),
-                "enter" => self.save(w, cx),
-                "tab" => {
-                    self.filter_menu = None;
-                    let order: &[Field] = if self.gif_tab {
-                        &GIF_ORDER
-                    } else {
-                        &RECORD_ORDER
-                    };
-                    let pos = if on_filter {
-                        Some(order.len())
-                    } else {
-                        order.iter().position(|&n| Some(n) == self.active)
-                    };
-                    let len = order.len() + usize::from(self.gif_tab);
-                    let next = if mods.shift {
-                        (pos.unwrap_or(0) + len - 1) % len
-                    } else {
-                        (pos.unwrap_or(len - 1) + 1) % len
-                    };
-                    if next == order.len() {
-                        self.filter_focus.focus(w, cx);
-                    } else {
-                        self.inputs[&order[next]].update(cx, |input, cx| input.focus(w, cx));
-                    }
+            match (key, self.focused(w)) {
+                ("enter" | "space" | "up" | "down", Some(Control::Select(kind))) => {
+                    self.open_menu(kind, w, cx)
                 }
-                "up" | "down" if self.active.is_some() => {
-                    self.adjust(self.active.unwrap(), key == "up", w, cx)
+                ("escape", _) => w.remove_window(),
+                ("enter", _) => self.save(w, cx),
+                ("tab", _) => {
+                    self.menu = None;
+                    self.next_control(mods.shift, w, cx);
                 }
+                ("up" | "down", Some(Control::Number(i))) => self.adjust(i, key == "up", w, cx),
                 _ => return,
             }
         }
@@ -435,6 +546,24 @@ impl Customize {
     }
 
     fn number(&self, i: Field, unit: &'static str, cx: &mut Context<Self>) -> Div {
+        if i == Field::Colors
+            && let Some(n) = self.mode.fixed_colors()
+        {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_between()
+                .h(px(38.))
+                .px(px(12.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(rgb(LINE))
+                .bg(rgb(0xf3f6fa))
+                .text_color(rgb(MUTED))
+                .child(n.to_string())
+                .child(self.label("固定", "Fixed"));
+        }
         let active = self.active == Some(i);
         let error = self.invalid(i, cx);
         let (zh, en, lo, hi) = i.details();
@@ -552,13 +681,14 @@ impl Customize {
             .border_color(rgb(0xe6eaf0))
             .children(
                 [
-                    self.label("通用", "General"),
-                    self.label("GIF 导出", "GIF export"),
+                    (Page::General, self.label("通用", "General")),
+                    (Page::Gif, self.label("GIF 导出", "GIF export")),
+                    (Page::Webp, self.label("WebP 导出", "WebP export")),
                 ]
                 .into_iter()
                 .enumerate()
-                .map(|(i, title)| {
-                    let selected = self.gif_tab == (i == 1);
+                .map(|(i, (page, title))| {
+                    let selected = self.page == page;
                     div()
                         .id(("tab", i))
                         .flex()
@@ -577,7 +707,8 @@ impl Customize {
                         .child(title)
                         .on_click(cx.listener(move |s, _, w, cx| {
                             s.focus.focus(w, cx);
-                            s.gif_tab = i == 1;
+                            s.page = page;
+                            s.menu = None;
                             cx.notify();
                         }))
                 }),
@@ -593,15 +724,26 @@ impl Customize {
         }
     }
 
-    fn filter_dropdown(&self, cx: &mut Context<Self>) -> Div {
-        let arrow = if self.filter_menu.is_some() {
+    fn choice_name(&self, kind: Dropdown, index: usize) -> &'static str {
+        match kind {
+            Dropdown::Palette => self.label(MODES[index].1, MODES[index].2),
+            Dropdown::Filter => self.filter_name(FILTERS[index]),
+            Dropdown::WebpMode if index == 0 => self.label("有损压缩", "Lossy"),
+            Dropdown::WebpMode => self.label("无损压缩", "Lossless"),
+        }
+    }
+
+    fn dropdown(&self, kind: Dropdown, cx: &mut Context<Self>) -> Div {
+        let selected = self.selected(kind);
+        let open = self.menu.filter(|(k, _)| *k == kind);
+        let arrow = if open.is_some() {
             Icon::ChevronUp
         } else {
             Icon::Chevron
         };
         let trigger = div()
-            .id("scale-filter")
-            .track_focus(&self.filter_focus)
+            .id(("dropdown", kind as usize))
+            .track_focus(&self.dropdown_focus[kind as usize])
             .flex()
             .items_center()
             .justify_between()
@@ -614,15 +756,15 @@ impl Customize {
             .cursor_pointer()
             .hover(|d| d.bg(rgb(0xf8f9fb)))
             .focus(|d| d.border_color(rgb(ACCENT)))
-            .child(self.filter_name(self.filter))
+            .child(self.choice_name(kind, selected))
             .child(arrow.draw(14., MUTED))
-            .on_click(cx.listener(|s, _, w, cx| s.open_filters(w, cx)));
+            .on_click(cx.listener(move |s, _, w, cx| s.open_menu(kind, w, cx)));
         div()
             .relative()
             .h(px(38.))
             .w_full()
             .child(trigger)
-            .when_some(self.filter_menu, |d, highlighted| {
+            .when_some(open, |d, (_, highlighted)| {
                 let menu = div()
                     .absolute()
                     .top(px(42.))
@@ -639,14 +781,14 @@ impl Customize {
                     .shadow_md()
                     // 在捕获阶段取消菜单，避免点击穿透到保存、页签或数字输入框。
                     .on_mouse_down_out(cx.listener(|s, _, w, cx| {
-                        s.filter_menu = None;
+                        s.menu = None;
                         w.prevent_default();
                         cx.stop_propagation();
                         cx.notify();
                     }))
-                    .children(FILTERS.into_iter().enumerate().map(|(i, filter)| {
+                    .children((0..kind.len()).map(|i| {
                         div()
-                            .id(("scale-choice", i))
+                            .id(("choice", i))
                             .cursor_pointer()
                             .flex()
                             .items_center()
@@ -655,118 +797,183 @@ impl Customize {
                             .px(px(8.))
                             .rounded(px(4.))
                             .when(i == highlighted, |d| d.bg(rgb(0xeff2f6)))
-                            .child(self.filter_name(filter))
-                            .when(filter == self.filter, |d| {
-                                d.child(Icon::Check.draw(15., ACCENT))
-                            })
+                            .child(self.choice_name(kind, i))
+                            .when(i == selected, |d| d.child(Icon::Check.draw(15., ACCENT)))
                             .on_mouse_move(cx.listener(move |s, _, _, cx| {
-                                if s.filter_menu != Some(i) {
-                                    s.filter_menu = Some(i);
+                                if s.menu.is_some() && s.menu != Some((kind, i)) {
+                                    s.menu = Some((kind, i));
                                     cx.notify();
                                 }
                             }))
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                s.filter = filter;
-                                s.filter_menu = None;
-                                cx.notify();
-                            }))
+                            .on_click(cx.listener(move |s, _, _, cx| s.choose(kind, i, cx)))
                     }));
                 d.child(deferred(menu))
             })
     }
 
+    fn export_row() -> Div {
+        div().flex().w_full().items_end().gap(px(10.))
+    }
+
+    fn field(&self, i: Field, unit: &'static str, cx: &mut Context<Self>) -> Div {
+        let (zh, en, _, _) = i.details();
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(self.label(zh, en))
+            .child(div().flex().w_full().child(self.number(i, unit, cx)))
+    }
+
+    fn hint(text: &'static str) -> Div {
+        div()
+            .rounded(px(6.))
+            .px(px(10.))
+            .py(px(8.))
+            .bg(rgb(0xf3f6fa))
+            .text_size(px(12.))
+            .text_color(rgb(MUTED))
+            .child(text)
+    }
+
     fn gif_options(&self, cx: &mut Context<Self>) -> Div {
-        let row = || {
-            div()
-                .flex()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap(px(10.))
-        };
-        let (_, zh, en) = Mode::ALL
-            .iter()
-            .find(|(mode, _, _)| *mode == self.mode)
-            .unwrap();
-        let mode = if self.mode == Mode::Custom {
-            self.label("自定义颜色数", "Custom colors")
-        } else {
-            self.label(zh, en)
-        };
         let hint = match self.active {
             Some(Field::Colors) => self.label(
-                "2 – 256 色。修改后自动切换为自定义调色。",
-                "2–256 colors. Editing switches to a custom palette.",
+                "2 – 256 色。减少颜色通常能缩小文件，但渐变可能出现色带。",
+                "2–256 colors. Fewer colors can reduce file size but may cause banding.",
             ),
             Some(Field::Scale) => self.label(
-                "10% – 100%，等比例缩放，仅影响导出的 GIF。",
-                "10–100%. Resizes the GIF and keeps its aspect ratio.",
+                "10% – 100%，先按所选算法缩小，再按最近邻放大比例导出。",
+                "10–100%. The selected filter downsizes the GIF before nearest-neighbor upscaling.",
+            ),
+            Some(Field::Upscale) => self.label(
+                "100% 不放大，最高 1000%。200% 将缩放后的宽高各放大一倍。",
+                "100% keeps the scaled size. 200% doubles both dimensions. Maximum: 1000%.",
             ),
             Some(Field::Fps) => self.label(
                 "0 表示保留原帧率。降低上限可减少帧数，保持播放时长。",
                 "0 keeps original timing. A lower limit drops frames, keeping duration.",
             ),
+            _ if self.mode.fixed_colors().is_some() => self.label(
+                "固定调色板使用 256 色，黑白使用 2 色。选择其他算法可调整颜色上限。",
+                "Fixed palette uses 256 colors and monochrome uses 2. Other modes allow a custom limit.",
+            ),
             _ if self.value(Field::Scale, cx) == Some(100) => self.label(
-                "100% 按原尺寸导出。缩小画面时才会使用所选算法。",
-                "At 100% the GIF keeps its original size. The filter applies only when downscaling.",
+                "导出缩放为 100% 时跳过缩小。放大始终使用最近邻算法。",
+                "At 100% scale, downscaling is skipped. Upscaling always uses nearest neighbor.",
             ),
             _ => match self.filter {
-                ScaleFilter::Nearest => self.label("适合像素画，缩小文字和细线时可能出现锯齿。", "Best for pixel art. Text and thin lines may look jagged."),
-                ScaleFilter::Triangle => self.label("缩放较快，画面平滑，文字边缘略柔和。", "Fast and smooth, with slightly softer text edges."),
-                ScaleFilter::CatmullRom => self.label("文字和图标边缘较清晰，适合录制桌面操作。", "Keeps text and icons sharp for desktop recordings."),
-                ScaleFilter::Lanczos3 => self.label("保留更多细节，缩放较慢，高对比边缘可能出现光晕。", "Preserves fine detail. Slower, with possible halos along high-contrast edges."),
+                ScaleFilter::Nearest => self.label(
+                    "适合像素画，缩小文字和细线时可能出现锯齿。",
+                    "Best for pixel art. Text and thin lines may look jagged.",
+                ),
+                ScaleFilter::Triangle => self.label(
+                    "缩放较快，画面平滑，文字边缘略柔和。",
+                    "Fast and smooth, with slightly softer text edges.",
+                ),
+                ScaleFilter::CatmullRom => self.label(
+                    "文字和图标边缘较清晰，适合录制桌面操作。",
+                    "Keeps text and icons sharp for desktop recordings.",
+                ),
+                ScaleFilter::Lanczos3 => self.label(
+                    "保留更多细节，缩放较慢，高对比边缘可能出现光晕。",
+                    "Preserves fine detail. Slower, with possible halos along high-contrast edges.",
+                ),
             },
         };
-        let field = |i: Field, unit: &'static str, cx: &mut Context<Self>| {
-            let (zh, en, _, _) = i.details();
+        let wide = || {
             div()
-                .flex_1()
+                .flex_grow(2.)
+                .flex_basis(px(10.))
                 .min_w_0()
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .child(self.label(zh, en))
-                .child(div().flex().w_full().child(self.number(i, unit, cx)))
         };
         Self::page()
             .child(
-                row()
-                    .child(Self::heading(
-                        Icon::Palette,
-                        self.label("调色模式", "Palette mode"),
-                    ))
-                    .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(mode)),
+                Self::export_row()
+                    .child(
+                        wide()
+                            .child(Self::heading(
+                                Icon::Palette,
+                                self.label("调色算法", "Palette algorithm"),
+                            ))
+                            .child(self.dropdown(Dropdown::Palette, cx)),
+                    )
+                    .child(self.field(Field::Colors, self.label("色", ""), cx)),
             )
             .child(
-                row()
-                    .child(field(Field::Scale, "%", cx))
-                    .child(field(Field::Fps, "FPS", cx))
-                    .child(field(Field::Colors, self.label("色", ""), cx)),
+                Self::export_row()
+                    .child(self.field(Field::Scale, "%", cx))
+                    .child(
+                        wide()
+                            .child(self.label("缩小算法", "Downscaling filter"))
+                            .child(self.dropdown(Dropdown::Filter, cx)),
+                    ),
             )
+            .child(
+                Self::export_row()
+                    .child(self.field(Field::Upscale, "%", cx))
+                    .child(self.field(Field::Fps, "FPS", cx)),
+            )
+            .child(Self::hint(hint))
+    }
+
+    fn webp_options(&self, cx: &mut Context<Self>) -> Div {
+        let hint = match self.active {
+            Some(Field::WebpScale) => self.label(
+                "10% – 100%，按比例缩小画面。100% 保留原始尺寸。",
+                "10–100%. Reduce the dimensions or keep the original size at 100%.",
+            ),
+            Some(Field::WebpFps) => self.label(
+                "0 表示沿用录制帧率。设置较低的上限可以减少帧数。",
+                "0 uses the recording frame rate. A lower cap reduces the frame count.",
+            ),
+            Some(Field::WebpCompression) => self.label(
+                "0 – 6。等级越高，编码通常越慢，文件可能更小。",
+                "0–6. Higher levels usually take longer and may produce smaller files.",
+            ),
+            _ if self.lossless => self.label(
+                "无损模式保留缩放后画面的颜色。质量值越高，编码器会花更多时间压缩。",
+                "Lossless preserves colors after scaling. Higher quality increases compression effort.",
+            ),
+            _ => self.label(
+                "图像质量 0 – 100。降低质量通常能缩小文件，但文字和细节可能变模糊。",
+                "Quality: 0–100. Lower values usually reduce file size but can blur text and details.",
+            ),
+        };
+        Self::page()
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(self.label("缩放算法", "Scaling algorithm"))
-                    .child(self.filter_dropdown(cx)),
+                    .child(Self::heading(
+                        Icon::Palette,
+                        self.label("压缩模式", "Compression mode"),
+                    ))
+                    .child(self.dropdown(Dropdown::WebpMode, cx)),
             )
             .child(
-                div()
-                    .rounded(px(6.))
-                    .px(px(10.))
-                    .py(px(8.))
-                    .bg(rgb(0xf3f6fa))
-                    .text_size(px(12.))
-                    .text_color(rgb(MUTED))
-                    .child(hint),
+                Self::export_row()
+                    .child(self.field(Field::WebpQuality, "", cx))
+                    .child(self.field(Field::WebpCompression, "", cx)),
             )
+            .child(
+                Self::export_row()
+                    .child(self.field(Field::WebpScale, "%", cx))
+                    .child(self.field(Field::WebpFps, "FPS", cx)),
+            )
+            .child(Self::hint(hint))
     }
 
     fn footer(&self, cx: &mut Context<Self>) -> Div {
-        let invalid = RECORD_ORDER
+        let invalid = Page::ALL
             .into_iter()
-            .chain(GIF_ORDER)
+            .flat_map(Page::fields)
             .find(|&i| self.invalid(i, cx));
         let button = |id: &'static str| {
             div()
@@ -820,15 +1027,15 @@ impl Customize {
                         .on_click(cx.listener(|s, _, w, cx| {
                             let cfg = Settings::default();
                             s.focus.focus(w, cx);
-                            let fields: &[Field] = if s.gif_tab {
-                                s.mode = cfg.mode;
-                                s.filter = cfg.gif.filter;
-                                &GIF_ORDER
-                            } else {
-                                s.set_language(cfg.english, w, cx);
-                                &RECORD_ORDER
-                            };
-                            for &i in fields {
+                            match s.page {
+                                Page::General => s.set_language(cfg.english, w, cx),
+                                Page::Gif => {
+                                    s.mode = cfg.gif.mode;
+                                    s.filter = cfg.gif.filter;
+                                }
+                                Page::Webp => s.lossless = cfg.webp.lossless,
+                            }
+                            for i in s.page.fields() {
                                 s.put(i, i.initial(&cfg, 640, 360), w, cx);
                             }
                             cx.notify();
@@ -900,10 +1107,10 @@ impl Render for Customize {
                     ),
             )
             .child(self.tabs(cx))
-            .child(if self.gif_tab {
-                self.gif_options(cx)
-            } else {
-                Self::page()
+            .child(match self.page {
+                Page::Gif => self.gif_options(cx),
+                Page::Webp => self.webp_options(cx),
+                Page::General => Self::page()
                     .child(self.language(cx))
                     .child(
                         group()
@@ -944,7 +1151,7 @@ impl Render for Customize {
                                 self.label(Field::Memory.details().0, Field::Memory.details().1),
                             ))
                             .child(row().child(self.number(Field::Memory, "MB", cx))),
-                    )
+                    ),
             })
             .child(self.footer(cx))
     }

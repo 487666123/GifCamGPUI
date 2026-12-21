@@ -1,6 +1,6 @@
 use super::{dialog, format_size, header, window_frame};
 use crate::{
-    encode::Report,
+    encode::{Output, Report},
     native::{Handle, WindowShape},
     tr,
 };
@@ -43,16 +43,23 @@ pub fn profile(report: Arc<Report>, cx: &mut App) {
 impl Render for Profile {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         Handle::new(w).shape(&mut self.shape, false);
-        let title = format!(
-            "{}   ·   {} {}   ·   {}   ·   {} {}/{}",
+        let gif = self.report.format == Output::Gif;
+        let mut title = format!(
+            "{} {}   ·   {} {}   ·   {}",
+            self.report.format.name(),
             tr("帧统计", "Profile"),
             self.report.stats.len(),
             tr("帧", "frames"),
-            format_size(self.report.bytes),
-            tr("预编码", "Cached"),
-            self.report.cached,
-            self.report.selected
+            format_size(self.report.bytes)
         );
+        if gif {
+            title += &format!(
+                "   ·   {} {}/{}",
+                tr("预编码", "Cached"),
+                self.report.cached,
+                self.report.selected
+            );
+        }
         let cell = |text: String| div().w(px(90.)).flex_none().child(text);
         window_frame(0xffffff, 0x50637c)
             .text_size(px(13.))
@@ -72,16 +79,13 @@ impl Render for Profile {
                     .py_2()
                     .px_4()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .children(
-                        [
-                            tr("帧号", "Frame"),
-                            tr("延时 (ms)", "Delay (ms)"),
-                            tr("颜色数", "Colors"),
-                            tr("透明占比", "Transparent"),
-                            tr("大小", "Size"),
-                        ]
-                        .map(|l| cell(l.into())),
-                    ),
+                    .child(cell(tr("帧号", "Frame").into()))
+                    .child(cell(tr("延时 (ms)", "Delay (ms)").into()))
+                    .when(gif, |d| {
+                        d.child(cell(tr("颜色数", "Colors").into()))
+                            .child(cell(tr("透明占比", "Transparent").into()))
+                    })
+                    .child(cell(tr("大小", "Size").into())),
             )
             .child(
                 uniform_list(
@@ -97,16 +101,17 @@ impl Render for Profile {
                                     .h(px(30.))
                                     .px_4()
                                     .bg(rgb(if i % 2 == 0 { 0xf6f8fa } else { 0xffffff }))
-                                    .children(
-                                        [
-                                            (i + 1).to_string(),
-                                            r.ms.to_string(),
-                                            r.colors.to_string(),
-                                            format!("{:.1}%", r.transparent),
-                                            format_size(r.bytes),
-                                        ]
-                                        .map(cell),
-                                    )
+                                    .child(cell((i + 1).to_string()))
+                                    .child(cell(if r.ms == 0 {
+                                        "—".into()
+                                    } else {
+                                        r.ms.to_string()
+                                    }))
+                                    .when(gif, |d| {
+                                        d.child(cell(r.colors.to_string()))
+                                            .child(cell(format!("{:.1}%", r.transparent)))
+                                    })
+                                    .child(cell(format_size(r.bytes)))
                                     .child(
                                         div().flex_1().child(
                                             div()

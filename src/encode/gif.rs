@@ -1,10 +1,10 @@
 use super::{Progress, Report, Stat};
 use crate::{
     frames::{Shot, dimensions},
-    settings::{Mode, Settings},
+    settings::{DefaultFormat, Mode, Settings},
 };
 use ::gif::{Encoder, Repeat};
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use quantette::{
     color_map::{IndexedColorMap, NearestNeighborColorMap},
     deps::palette::Srgb,
@@ -28,6 +28,7 @@ use gif_frames::{Block, Indexed, Prepared, SharedPalette};
 #[derive(Clone, Copy, PartialEq)]
 struct Options {
     source: (u32, u32),
+    scaled: (u32, u32),
     size: (u32, u32),
     filter: Option<image::imageops::FilterType>,
     mode: Mode,
@@ -36,20 +37,35 @@ struct Options {
 }
 
 impl Options {
-    fn new(cfg: &Settings, source: (u32, u32), alpha: bool) -> Self {
-        let colors = cfg.mode.color_limit(cfg.colors);
-        Self {
+    fn new(cfg: &Settings, source: (u32, u32), alpha: bool) -> Result<Self> {
+        let (w, h) = cfg.gif.size(source);
+        ensure!(
+            w <= u16::MAX as u32
+                && h <= u16::MAX as u32
+                && u64::from(w) * u64::from(h) <= 100_000_000,
+            "{} ({w} × {h})",
+            crate::tr(
+                "GIF 画布过大，请降低缩放或放大比例",
+                "GIF canvas too large. Reduce the scale or upscale percentage."
+            )
+        );
+        Ok(Self {
             source,
-            size: cfg.gif.size(source),
+            scaled: cfg.gif.scaled_size(source),
+            size: (w, h),
             filter: cfg.gif.resize_filter(),
-            mode: if cfg.mode == Mode::Custom && colors == 256 {
-                Mode::Quantize
-            } else {
-                cfg.mode
-            },
-            colors,
+            mode: cfg.gif.mode,
+            colors: cfg.gif.color_limit(),
             alpha,
-        }
+        })
+    }
+
+    fn working_bytes(self, base: usize) -> usize {
+        // 缩小需要浮点缓冲；放大后还要为索引、变化区域和压缩数据留出空间。
+        let source = self.source.0 as usize * self.source.1 as usize;
+        let output = self.size.0 as usize * self.size.1 as usize;
+        let per_pixel = if self.source == self.scaled { base } else { 28 };
+        (source * per_pixel).max(output * base)
     }
 }
 
@@ -161,6 +177,20 @@ fn quantize(rgb: &[Srgb<u8>], opt: Options, trans: bool) -> Result<(Vec<u8>, Vec
     if rgb.is_empty() {
         return Ok((vec![0, 0, 0], vec![]));
     }
+    // 双色图含透明像素时只剩一个可见颜色，避免灰度除零和 WIC 单色调色失败。
+    if limit == 1 && opt.mode != Mode::Mono {
+        let mut sum = [0u64; 3];
+        for p in rgb {
+            sum[0] += u64::from(p.red);
+            sum[1] += u64::from(p.green);
+            sum[2] += u64::from(p.blue);
+        }
+        let mut color = sum.map(|v| (v / rgb.len() as u64) as u8);
+        if opt.mode == Mode::Gray {
+            color = [image::Pixel::to_luma(&image::Rgb(color))[0]; 3];
+        }
+        return Ok((color.to_vec(), vec![0; rgb.len()]));
+    }
     if matches!(opt.mode, Mode::Gray | Mode::Mono) {
         let n = if opt.mode == Mode::Mono { 2 } else { limit };
         let pal = (0..n)
@@ -225,10 +255,10 @@ fn quantize(rgb: &[Srgb<u8>], opt: Options, trans: bool) -> Result<(Vec<u8>, Vec
 
 fn index_frame(shot: &Shot, opt: Options) -> Result<Indexed> {
     let source = shot.canvas(opt.source)?;
-    let (w, h) = opt.size;
+    let (w, h) = opt.scaled;
     let resized;
     let img = if let Some(filter) = opt.filter
-        && opt.source != opt.size
+        && opt.source != opt.scaled
     {
         resized = image::imageops::resize(&*source, w, h, filter);
         &resized
@@ -262,11 +292,15 @@ fn index_frame(shot: &Shot, opt: Options) -> Result<Indexed> {
     } else {
         indices
     };
-    Ok(Indexed {
+    let mut image = Indexed {
         pixels: buffer,
         palette: pal,
         visible: rgb.len(),
-    })
+    };
+    if opt.scaled != opt.size {
+        image.upscale(opt.scaled, opt.size);
+    }
+    Ok(image)
 }
 
 fn tick(ms: u64, fps: u32) -> u64 {
@@ -293,7 +327,7 @@ impl PreEncoder {
         let Some(shot) = film.last() else {
             return;
         };
-        if cfg.disk {
+        if cfg.disk || cfg.default_format != DefaultFormat::Gif {
             return;
         }
         let fps = cfg.gif.fps;
@@ -303,7 +337,10 @@ impl PreEncoder {
             return;
         }
         let index = film.len() - 1;
-        let options = Options::new(cfg, (shot.w, shot.h), false);
+        let Ok(options) = Options::new(cfg, (shot.w, shot.h), false) else {
+            // 预编码只跳过超限画面，正式生成时再提示用户调整比例。
+            return;
+        };
         if shot.alpha
             || !self
                 .cache
@@ -311,12 +348,7 @@ impl PreEncoder {
         {
             return;
         }
-        let budget = if options.source == options.size {
-            8
-        } else {
-            28
-        };
-        let max = (128 * 1024 * 1024 / (shot.w as usize * shot.h as usize * budget)).clamp(1, 6);
+        let max = (128 * 1024 * 1024 / options.working_bytes(8)).clamp(1, 6);
         if PENDING
             .try_update(Relaxed, Relaxed, |n| (n < max).then_some(n + 1))
             .is_err()
@@ -398,16 +430,14 @@ pub(super) fn write(
 ) -> Result<Report> {
     let mut report = Report::default();
     let source = dimensions(film);
-    let options = Options::new(cfg, source, film.iter().any(|s| s.alpha));
+    let options = Options::new(cfg, source, film.iter().any(|s| s.alpha))?;
     let frames = cache.snapshot(options);
     let prepare = |i: usize| Prepared::new(&film[i], options, frames.get(&i).map(Arc::as_ref));
     let (w, h) = options.size;
     let plan = timeline(film, cfg.gif.fps);
     report.selected = plan.len();
-    // 缩放的中间缓冲使用浮点通道，降低大画布的并行批量。
-    let bytes_per_pixel = if source == (w, h) { 14 } else { 28 };
-    let batch = (256 * 1024 * 1024 / (source.0 as usize * source.1 as usize * bytes_per_pixel))
-        .clamp(1, rayon::current_num_threads() * 2);
+    let batch =
+        (256 * 1024 * 1024 / options.working_bytes(14)).clamp(1, rayon::current_num_threads() * 2);
     // 从整段时间轴均匀取样。样本复用于正式编码，额外索引图限制在一个批次内。
     let stride = plan.len().div_ceil(batch.min(16)).max(1);
     let mut samples = Vec::new();

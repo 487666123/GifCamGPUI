@@ -1,7 +1,7 @@
 use super::Progress;
 use crate::{
     frames::{Shot, dimensions},
-    settings::Settings,
+    settings::{Settings, scale_size},
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -20,7 +20,11 @@ pub(super) fn write(
     progress: &Progress,
 ) -> Result<()> {
     let (w, h) = dimensions(film);
-    let fps = cfg.fps[cfg.rate];
+    let fps = if ext == "webp" {
+        cfg.webp_fps()
+    } else {
+        cfg.fps[cfg.rate]
+    };
     let mut cmd = Command::new("ffmpeg.exe");
     cmd.creation_flags(0x08000000).args([
         "-hide_banner",
@@ -40,7 +44,33 @@ pub(super) fn write(
         "-an",
     ]);
     if ext == "webp" {
-        cmd.args(["-c:v", "libwebp_anim", "-loop", "0", "-quality", "85"]);
+        let webp = &cfg.webp;
+        let (width, height) = scale_size((w, h), webp.scale);
+        ensure!(
+            width <= 16383 && height <= 16383,
+            "{}",
+            crate::tr(
+                "WebP 宽高不能超过 16383 像素，请降低导出缩放。",
+                "WebP dimensions cannot exceed 16383 pixels. Reduce the export scale."
+            )
+        );
+        if (width, height) != (w, h) {
+            cmd.args(["-vf", &format!("scale={width}:{height}:flags=bilinear")]);
+        }
+        cmd.args([
+            "-c:v",
+            "libwebp_anim",
+            "-loop",
+            "0",
+            "-pix_fmt",
+            "bgra",
+            "-lossless",
+            if webp.lossless { "1" } else { "0" },
+            "-quality",
+            &webp.quality.to_string(),
+            "-compression_level",
+            &webp.compression.to_string(),
+        ]);
     } else if ext == "mp4" {
         cmd.args([
             "-vf",
