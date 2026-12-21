@@ -1,7 +1,8 @@
 use crate::{
     encode,
-    frames::{Film, Settings, Shot, memory},
+    frames::{Film, Shot, memory},
     native::{Area, Handle},
+    settings::Settings,
 };
 use anyhow::{Context, Result, ensure};
 use image::RgbaImage;
@@ -73,14 +74,16 @@ impl Surface {
                 "{}",
                 crate::tr("无法创建设备上下文", "Cannot create a device context")
             );
-            let mut info = BITMAPINFO::default();
-            info.bmiHeader = BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB,
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    ..Default::default()
+                },
                 ..Default::default()
             };
             let mut ptr = null_mut();
@@ -157,7 +160,7 @@ impl Surface {
             GdiFlush();
             let buf = std::slice::from_raw_parts_mut(self.ptr, a.w as usize * a.h as usize * 4);
             // BI_RGB 不保证第四个字节有效，统一为不透明再比较。
-            for p in buf.chunks_exact_mut(4) {
+            for p in buf.as_chunks_mut::<4>().0 {
                 p[3] = 255;
             }
             Ok(buf)
@@ -173,7 +176,13 @@ pub struct Recording {
 }
 
 impl Recording {
-    pub fn start(hwnd: Handle, full: bool, cfg: Settings, mut film: Film) -> Result<Self> {
+    pub fn start(
+        hwnd: Handle,
+        full: bool,
+        cfg: Settings,
+        mut film: Film,
+        cache: encode::FrameCache,
+    ) -> Result<Self> {
         let (stop, rx) = mpsc::channel();
         let (tx, result) = mpsc::channel();
         let count = Arc::new(AtomicUsize::new(film.len()));
@@ -183,7 +192,7 @@ impl Recording {
         thread::Builder::new()
             .name("capture".into())
             .spawn(move || {
-                let res = record(hwnd, screen, &cfg, &mut film, &meter, rx);
+                let res = record(hwnd, screen, &cfg, &mut film, &meter, rx, cache);
                 let _ = tx.send((film, res));
             })?;
         Ok(Self {
@@ -205,10 +214,11 @@ fn record(
     film: &mut Film,
     count: &AtomicUsize,
     rx: mpsc::Receiver<()>,
+    cache: encode::FrameCache,
 ) -> Result<()> {
     let period = Duration::from_secs_f64(1. / cfg.fps[cfg.rate] as f64);
     let mut surface = Surface::default();
-    let mut encoder = encode::PreEncoder::new(film);
+    let mut encoder = encode::PreEncoder::new(film, cache.clone());
     let mut used = memory(film);
     let mut previous = film.last().map(Shot::pixels).transpose()?;
     let mut next = Instant::now();
@@ -229,6 +239,7 @@ fn record(
             .is_some_and(|p| p.width() == a.w as u32 && p.as_raw() == buf)
         {
             used += buf.len();
+            cache.resize(cfg, used);
             ensure!(
                 cfg.disk || used <= cfg.limit_mb * 1048576,
                 "{} MB: {}",

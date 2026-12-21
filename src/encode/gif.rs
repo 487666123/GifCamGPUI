@@ -1,6 +1,10 @@
-use crate::frames::{Mode, Settings, Shot, dimensions};
-use anyhow::{Context, Result, ensure};
-use gif::{Encoder, Repeat};
+use super::{Progress, Report, Stat};
+use crate::{
+    frames::{Shot, dimensions},
+    settings::{Mode, Settings},
+};
+use ::gif::{Encoder, Repeat};
+use anyhow::Result;
 use quantette::{
     color_map::{IndexedColorMap, NearestNeighborColorMap},
     deps::palette::Srgb,
@@ -8,72 +12,18 @@ use quantette::{
 };
 use rayon::prelude::*;
 use std::{
+    collections::BTreeMap,
     fs::File,
-    io::{BufWriter, Read, Seek, Write},
-    os::windows::process::CommandExt,
-    path::Path,
-    process::{Command, Stdio},
+    io::{self, BufWriter, Write},
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering::Relaxed},
     },
 };
 
+#[path = "gif_frames.rs"]
 mod gif_frames;
 use gif_frames::{Block, Indexed, Prepared, SharedPalette};
-
-#[derive(Clone, Copy, PartialEq)]
-pub enum Output {
-    Gif,
-    Profile,
-    Avi,
-    Mp4,
-    Webp,
-}
-
-impl Output {
-    pub fn ext(self) -> &'static str {
-        match self {
-            Self::Avi => "avi",
-            Self::Mp4 => "mp4",
-            Self::Webp => "webp",
-            _ => "gif",
-        }
-    }
-}
-
-pub struct Stat {
-    pub bytes: u64,
-    pub colors: usize,
-    pub transparent: f32,
-    pub ms: u64,
-}
-
-#[derive(Default)]
-pub struct Report {
-    pub frames: usize,
-    pub selected: usize,
-    pub bytes: u64,
-    pub cached: usize,
-    pub stats: Vec<Stat>,
-}
-
-#[derive(Default)]
-pub struct Progress {
-    pub cancel: AtomicBool,
-    pub done: AtomicUsize,
-}
-
-impl Progress {
-    fn check(&self) -> Result<()> {
-        ensure!(
-            !self.cancel.load(Relaxed),
-            "{}",
-            crate::tr("已取消", "Canceled")
-        );
-        Ok(())
-    }
-}
 
 #[derive(Clone, Copy, PartialEq)]
 struct Options {
@@ -103,10 +53,69 @@ impl Options {
     }
 }
 
-pub struct Cached {
+struct Cached {
     options: Options,
     image: Arc<Indexed>,
     lzw: Vec<u8>,
+}
+
+impl Cached {
+    fn bytes(&self) -> usize {
+        self.image.pixels.capacity() + self.image.palette.capacity() + self.lzw.capacity()
+    }
+}
+
+// 只在同一段连续录制内按帧号复用。新建、导入和切换参数时更换整份缓存。
+#[derive(Default, Clone)]
+pub struct FrameCache(Arc<Mutex<CacheData>>);
+
+#[derive(Default)]
+struct CacheData {
+    frames: BTreeMap<usize, Arc<Cached>>,
+    used: usize,
+    budget: usize,
+}
+
+impl FrameCache {
+    pub fn resize(&self, cfg: &Settings, original: usize) {
+        let limit = cfg.limit_mb * 1024 * 1024;
+        let mut data = self.0.lock().unwrap();
+        data.budget = if cfg.disk {
+            0
+        } else {
+            (limit / 4)
+                .min(256 * 1024 * 1024)
+                .min(limit.saturating_sub(original))
+        };
+        while data.used > data.budget {
+            let Some((_, old)) = data.frames.pop_first() else {
+                break;
+            };
+            data.used -= old.bytes();
+        }
+    }
+
+    fn accepts(&self, index: usize, bytes: usize) -> bool {
+        let data = self.0.lock().unwrap();
+        data.used + bytes <= data.budget && !data.frames.contains_key(&index)
+    }
+
+    fn insert(&self, index: usize, frame: Cached) {
+        let mut data = self.0.lock().unwrap();
+        let bytes = frame.bytes();
+        // 任务执行期间预算可能收紧，写入时再核对一次。
+        if data.used + bytes <= data.budget && !data.frames.contains_key(&index) {
+            data.used += bytes;
+            data.frames.insert(index, Arc::new(frame));
+        }
+    }
+
+    fn snapshot(&self, options: Options) -> BTreeMap<usize, Arc<Cached>> {
+        let mut data = self.0.lock().unwrap();
+        data.frames.retain(|_, c| c.options == options);
+        data.used = data.frames.values().map(|c| c.bytes()).sum();
+        data.frames.clone()
+    }
 }
 
 fn windows_palette(rgb: &[Srgb<u8>], limit: usize) -> Result<quantette::PaletteBuf<Srgb<u8>>> {
@@ -267,13 +276,15 @@ fn tick(ms: u64, fps: u32) -> u64 {
 // 按导出时间轴跳过无需预编码的帧。
 pub struct PreEncoder {
     elapsed: u64,
+    cache: FrameCache,
 }
 
 impl PreEncoder {
-    pub fn new(film: &[Shot]) -> Self {
+    pub fn new(film: &[Shot], cache: FrameCache) -> Self {
         let prefix = &film[..film.len().saturating_sub(1)];
         Self {
             elapsed: prefix.iter().map(|s| s.ms).sum(),
+            cache,
         }
     }
 
@@ -291,10 +302,15 @@ impl PreEncoder {
         if fps > 0 && tick(start, fps) == tick(self.elapsed, fps) {
             return;
         }
-        if shot.alpha || shot.cache.get().is_some() {
+        let index = film.len() - 1;
+        let options = Options::new(cfg, (shot.w, shot.h), false);
+        if shot.alpha
+            || !self
+                .cache
+                .accepts(index, options.size.0 as usize * options.size.1 as usize)
+        {
             return;
         }
-        let options = Options::new(cfg, (shot.w, shot.h), false);
         let budget = if options.source == options.size {
             8
         } else {
@@ -309,15 +325,19 @@ impl PreEncoder {
         }
         // 限制后台预编码的内存和任务数量，队列满时优先抓帧。
         let shot = shot.clone();
+        let cache = self.cache.clone();
         rayon::spawn_fifo(move || {
             if let Ok(image) = index_frame(&shot, options) {
                 let mut lzw = gif_frames::lzw(&image.pixels);
                 lzw.shrink_to_fit();
-                let _ = shot.cache.set(Cached {
-                    options,
-                    image: Arc::new(image),
-                    lzw,
-                });
+                cache.insert(
+                    index,
+                    Cached {
+                        options,
+                        image: Arc::new(image),
+                        lzw,
+                    },
+                );
             }
             PENDING.fetch_sub(1, Relaxed);
         });
@@ -351,16 +371,36 @@ fn timeline(film: &[Shot], fps: u32) -> Vec<(usize, u64)> {
     selected
 }
 
-fn gif(
+// 在缓冲写入之前统计逻辑字节数，不为每一帧查询文件位置或刷新磁盘。
+struct CountingWriter<W> {
+    inner: W,
+    bytes: u64,
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.bytes += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+pub(super) fn write(
     file: &File,
     film: &[Shot],
     cfg: &Settings,
     progress: &Progress,
-    profile: bool,
+    cache: &FrameCache,
 ) -> Result<Report> {
     let mut report = Report::default();
     let source = dimensions(film);
     let options = Options::new(cfg, source, film.iter().any(|s| s.alpha));
+    let frames = cache.snapshot(options);
+    let prepare = |i: usize| Prepared::new(&film[i], options, frames.get(&i).map(Arc::as_ref));
     let (w, h) = options.size;
     let plan = timeline(film, cfg.gif.fps);
     report.selected = plan.len();
@@ -378,12 +418,16 @@ fn gif(
             .par_chunks(stride)
             .map(|chunk| {
                 progress.check()?;
-                Prepared::new(&film[chunk[0].0], options)
+                prepare(chunk[0].0)
             })
             .collect::<Result<Vec<_>>>()?;
         SharedPalette::choose(&samples, options.colors)
     };
-    let mut enc = Encoder::new(BufWriter::new(file), w as u16, h as u16, &global.bytes)?;
+    let writer = CountingWriter {
+        inner: BufWriter::new(file),
+        bytes: 0,
+    };
+    let mut enc = Encoder::new(writer, w as u16, h as u16, &global.bytes)?;
     enc.set_repeat(Repeat::Infinite)?;
     let (mut elapsed, mut written) = (0u64, 0u64);
     let mut write_block = |mut block: Block<'_>, end: u64| -> Result<()> {
@@ -392,22 +436,15 @@ fn gif(
         while written < target {
             progress.check()?;
             block.frame.delay = (target - written).min(u16::MAX as u64) as u16;
-            let before = if profile {
-                enc.get_mut().stream_position()?
-            } else {
-                0
-            };
+            let before = enc.get_mut().bytes;
             enc.write_lzw_pre_encoded_frame(&block.frame)?;
-            report.frames += 1;
             written += block.frame.delay as u64;
-            if profile {
-                report.stats.push(Stat {
-                    bytes: enc.get_mut().stream_position()? - before,
-                    colors: block.colors,
-                    transparent: block.transparent,
-                    ms: block.frame.delay as u64 * 10,
-                });
-            }
+            report.stats.push(Stat {
+                bytes: enc.get_mut().bytes - before,
+                colors: block.colors,
+                transparent: block.transparent,
+                ms: block.frame.delay as u64 * 10,
+            });
         }
         Ok(())
     };
@@ -423,7 +460,7 @@ fn gif(
                 if !samples.is_empty() && pos.is_multiple_of(stride) {
                     return Ok(samples[pos / stride].clone());
                 }
-                Prepared::new(&film[i], options)
+                prepare(i)
             })
             .collect::<Result<Vec<_>>>()?;
         report.cached += images.iter().filter(|p| p.cached.is_some()).count();
@@ -458,188 +495,4 @@ fn gif(
     progress.done.store(film.len(), Relaxed);
     enc.into_inner()?.flush()?;
     Ok(report)
-}
-
-fn video(path: &Path, ext: &str, film: &[Shot], cfg: &Settings, progress: &Progress) -> Result<()> {
-    let (w, h) = dimensions(film);
-    let fps = cfg.fps[cfg.rate];
-    let mut cmd = Command::new("ffmpeg.exe");
-    cmd.creation_flags(0x08000000).args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "bgra",
-        "-s",
-        &format!("{w}x{h}"),
-        "-framerate",
-        &fps.to_string(),
-        "-i",
-        "pipe:0",
-        "-an",
-    ]);
-    if ext == "webp" {
-        cmd.args(["-c:v", "libwebp_anim", "-loop", "0", "-quality", "85"]);
-    } else if ext == "mp4" {
-        cmd.args([
-            "-vf",
-            "pad=ceil(iw/2)*2:ceil(ih/2)*2",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-pix_fmt",
-            "yuv420p",
-        ]);
-    } else {
-        cmd.args(["-c:v", "rawvideo", "-pix_fmt", "bgr24"]);
-    }
-    let mut child = cmd
-        .args(["-f", ext])
-        .arg(path)
-        .stdin(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .context(crate::tr(
-            "启动 FFmpeg 失败，请检查 PATH",
-            "Cannot start FFmpeg. Check PATH.",
-        ))?;
-    let result = (|| -> Result<()> {
-        let mut input = child
-            .stdin
-            .take()
-            .context(crate::tr("FFmpeg 输入不可用", "FFmpeg input unavailable"))?;
-        let (mut elapsed, mut written) = (0, 0);
-        for shot in film {
-            progress.check()?;
-            let img = shot.canvas((w, h))?;
-            elapsed += shot.ms;
-            let target = ((elapsed * fps as u64 + 500) / 1000).max(1);
-            while written < target {
-                progress.check()?;
-                input.write_all(img.as_raw())?;
-                written += 1;
-            }
-            progress.done.fetch_add(1, Relaxed);
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
-    result?;
-    ensure!(
-        status.success(),
-        "{}: {status}",
-        crate::tr("FFmpeg 导出失败", "FFmpeg export failed")
-    );
-    Ok(())
-}
-
-// 预览和保存共用最终文件，最后一个使用者释放时自动清理。
-pub struct GifFile {
-    pub path: tempfile::TempPath,
-    pub report: Report,
-}
-
-impl GifFile {
-    pub fn prepare(film: &[Shot], cfg: &Settings, progress: &Progress) -> Result<Self> {
-        let (report, path) = render(&std::env::temp_dir(), Output::Gif, film, cfg, progress)?;
-        Ok(Self { path, report })
-    }
-
-    pub fn save(&self, path: &Path, progress: &Progress) -> Result<Report> {
-        // 在目标目录写完再替换，取消和写入失败都不会破坏已有文件。
-        let mut dest = tempfile::Builder::new()
-            .prefix(".gifcam-")
-            .tempfile_in(path.parent().context("GIF")?)?;
-        let mut source = File::open(&self.path)?;
-        let mut buf = vec![0; 1024 * 1024];
-        let mut bytes = 0;
-        loop {
-            progress.check()?;
-            let n = source.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            dest.write_all(&buf[..n])?;
-            bytes += n as u64;
-        }
-        ensure!(
-            bytes == self.report.bytes,
-            "{}",
-            crate::tr("GIF 缓存不完整", "Incomplete GIF cache")
-        );
-        dest.flush()?;
-        progress.check()?;
-        dest.persist(path)?;
-        Ok(Report {
-            bytes,
-            frames: self.report.frames,
-            selected: self.report.selected,
-            cached: self.report.cached,
-            stats: vec![],
-        })
-    }
-}
-
-pub fn export(
-    path: Option<&Path>,
-    out: Output,
-    film: &[Shot],
-    cfg: &Settings,
-    progress: Arc<Progress>,
-) -> Result<Report> {
-    if out == Output::Profile {
-        return Ok(render(&std::env::temp_dir(), out, film, cfg, &progress)?.0);
-    }
-    let path = path.context("Missing export path")?;
-    let dir = path
-        .parent()
-        .context(crate::tr("无效路径", "Invalid path"))?;
-    let (report, draft) = render(dir, out, film, cfg, &progress)?;
-    draft.persist(path)?;
-    Ok(report)
-}
-
-fn render(
-    dir: &Path,
-    out: Output,
-    film: &[Shot],
-    cfg: &Settings,
-    progress: &Progress,
-) -> Result<(Report, tempfile::TempPath)> {
-    progress.check()?;
-    ensure!(
-        !film.is_empty(),
-        "{}",
-        crate::tr("请先录制", "Record first")
-    );
-    let tmp = tempfile::Builder::new()
-        .prefix(".gifcam-")
-        .tempfile_in(dir)?;
-    let (width, height) = dimensions(film);
-    ensure!(
-        width as u64 * height as u64 <= 100_000_000,
-        "{}",
-        crate::tr("导出画布过大", "Output canvas too large")
-    );
-    let (mut report, path_tmp) = if out.ext() == "gif" {
-        let report = gif(tmp.as_file(), film, cfg, progress, out == Output::Profile)?;
-        (report, tmp.into_temp_path())
-    } else {
-        // 在 FFmpeg 接管文件前释放 Windows 文件句柄。
-        let path_tmp = tmp.into_temp_path();
-        video(&path_tmp, out.ext(), film, cfg, progress)?;
-        (Report::default(), path_tmp)
-    };
-    progress.check()?;
-    let bytes = std::fs::metadata(&path_tmp)?.len();
-    ensure!(bytes > 0, "{}", crate::tr("编码结果为空", "Empty output"));
-    report.bytes = bytes;
-    Ok((report, path_tmp))
 }

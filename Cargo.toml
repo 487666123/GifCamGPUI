@@ -16,7 +16,7 @@ gpui_platform = "0.3.0"
 gpui-component = "=1.1.0"
 raw-window-handle = "0.6"
 gif = "0.14"
-image = { version = "0.25", default-features = false, features = ["png", "gif"] }
+image = { version = "0.25", default-features = false, features = ["gif"] }
 rayon = "1"
 quantette = { version = "0.6", default-features = false, features = ["std"] }
 global-hotkey = "0.11"

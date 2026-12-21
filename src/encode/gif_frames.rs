@@ -1,4 +1,4 @@
-use super::{Options, Shot, index_frame};
+use super::{Cached, Options, Shot, index_frame};
 use anyhow::Result;
 use gif::{DisposalMethod, Frame};
 use std::{borrow::Cow, collections::HashMap, sync::Arc};
@@ -47,8 +47,8 @@ pub(super) struct Prepared<'a> {
 }
 
 impl<'a> Prepared<'a> {
-    pub fn new(shot: &'a Shot, options: Options) -> Result<Self> {
-        if let Some(cache) = shot.cache.get().filter(|c| c.options == options) {
+    pub fn new(shot: &Shot, options: Options, cached: Option<&'a Cached>) -> Result<Self> {
+        if let Some(cache) = cached {
             return Ok(Self {
                 image: cache.image.clone(),
                 cached: Some(&cache.lzw),

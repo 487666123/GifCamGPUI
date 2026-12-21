@@ -211,18 +211,19 @@ impl Handle {
             self.fit(Area { x, y, w, h });
         }
     }
-    pub fn menu(self, items: &[(usize, String, bool)], anchor: f32) -> usize {
+    pub fn menu<T: Copy>(self, items: &[(Option<T>, String, bool)], anchor: f32) -> Option<T> {
         unsafe {
             let m = CreatePopupMenu();
-            for (id, label, checked) in items {
-                let flags = if *id == 0 {
+            for (index, (command, label, checked)) in items.iter().enumerate() {
+                let flags = if command.is_none() {
                     MF_SEPARATOR
                 } else if *checked {
                     MF_CHECKED
                 } else {
                     MF_STRING
                 };
-                AppendMenuW(m, flags, *id, wide(label).as_ptr());
+                // Win32 保留 0 表示取消，命令编号只在弹出菜单期间使用。
+                AppendMenuW(m, flags, index + 1, wide(label).as_ptr());
             }
             let a = self.area();
             let scale = GetDpiForWindow(self.raw()) as f32 / 96.;
@@ -238,7 +239,7 @@ impl Handle {
                 self.consume_menu_dismissal();
             }
             DestroyMenu(m);
-            result as usize
+            items.get((result as usize).checked_sub(1)?)?.0
         }
     }
     // Windows 退出菜单循环后可能把用来取消菜单的按下消息留给原窗口。
