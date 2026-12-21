@@ -22,8 +22,7 @@ fn tr(zh: &'static str, en: &'static str) -> &'static str {
 
 fn main() {
     gpui_platform::application().run(|cx| {
-        gpui_component::init(cx);
-        gpui_component::Theme::change(gpui_component::ThemeMode::Light, None, cx);
+        gpui_base::init(cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();

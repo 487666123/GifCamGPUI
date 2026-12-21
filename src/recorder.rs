@@ -120,7 +120,6 @@ impl Recorder {
         });
         let saved = cfg.clone();
         ENGLISH.store(cfg.english, Relaxed);
-        gpui_component::set_locale(if cfg.english { "en" } else { "zh-CN" });
         if cfg.remember
             && let Some(a) = cfg.position
         {
@@ -203,7 +202,6 @@ impl Recorder {
         let previous = std::mem::replace(&mut self.cfg, cfg);
         if previous.english != self.cfg.english {
             ENGLISH.store(self.cfg.english, Relaxed);
-            gpui_component::set_locale(if self.cfg.english { "en" } else { "zh-CN" });
             self.status.clear();
         }
         let hwnd = self.hwnd;

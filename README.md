@@ -13,7 +13,7 @@ Windows 10 2004 及以上版本、Windows 11，x64。双击 `GifCamGPUI.exe` 启
 - 窗口较矮时，将鼠标移到右侧按钮栏，用滚轮平滑滚动。按钮保持原有高度，滚动条隐藏。
 - 点击右下角「设置」或按 `Ctrl+U`，选择「界面语言」→ English → Save 可切换英文。配置文件为 `%APPDATA%\GifCamGPUI\settings.json`。系统对话框及底层错误消息沿用系统或库的语言。
 - 配置发生变化时先写入同目录的临时文件，再替换原文件。配置无法解析时启动会显示提示并使用默认值；下次写入前会把原始内容备份为 `settings-invalid-*.json`。备份失败时保留原文件。
-- 设置页使用 `gpui-component` 文本框。单击定位光标、拖动选取数字，可复制、粘贴、撤销，也可用上下箭头微调。Tab 和 Shift+Tab 切换数字框；按 Enter 保存，Esc 放弃修改。「恢复默认」只重置当前页，保存后生效。
+- 设置页使用 `gpui-base` 的单行编辑器。单击定位光标、拖动选取数字，可用快捷键或右键菜单剪切、复制、粘贴和全选，支持撤销、重做及上下箭头微调。Tab 和 Shift+Tab 切换控件；在数字框中按 Enter 保存，Esc 放弃修改。「恢复默认」只重置当前页，保存后生效。
 - 全屏模式录制开始时窗口所在的显示器。可在录制菜单开启全局 `Ctrl+R`，在其他程序中控制开始和停止。
 - 打开已有 GIF 后可预览、续录和另存。拖放时请落在标题栏或右侧面板上。不同尺寸的帧按左上角对齐，空白处补黑。
 
@@ -60,3 +60,5 @@ MP4（H.264）、AVI（未压缩）和 WebP 动图（需 `libwebp_anim`）使用
 ## 构建
 
 Rust MSVC、Visual Studio C++ 构建工具与 Windows SDK。运行 `cargo build --release --locked`，产物为 `target\release\gifcam-gpui.exe`。应用图标从 `assets/app.svg` 生成并嵌入可执行文件。
+
+精简版使用 `cargo build --profile compact --locked`，产物为 `target\compact\gifcam-gpui.exe`。该配置保留 Release 的优化等级，启用完整 LTO、单代码生成单元和符号剥离，构建时间通常更长。

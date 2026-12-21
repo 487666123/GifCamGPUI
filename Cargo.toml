@@ -13,7 +13,7 @@ anyhow = "1"
 futures = "0.3"
 gpui = "0.3.0"
 gpui_platform = "0.3.0"
-gpui-component = "=1.1.0"
+gpui-base = "=1.1.0"
 raw-window-handle = "0.6"
 gif = "0.14"
 image = { version = "0.25", default-features = false, features = ["gif"] }
@@ -31,3 +31,10 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphic
 [profile.release]
 opt-level = 3
 strip = "debuginfo"
+
+# 单独构建精简版，保留常规 Release 的编译速度和产物。
+[profile.compact]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

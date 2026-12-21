@@ -7,11 +7,11 @@ use crate::{
     tr,
 };
 use gpui::{prelude::*, *};
-use gpui_component::{
+use gpui_base::{
     Root,
-    input::{Input, InputEvent, InputState},
+    input::{self, Input, InputAccessibility, InputEditorStyle, InputEvent, InputState},
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, rc::Rc};
 
 struct Customize {
     shape: Option<WindowShape>,
@@ -64,6 +64,48 @@ const MUTED: u32 = 0x617086;
 const LINE: u32 = 0xd8dfe9;
 
 impl Field {
+    fn localize(self, state: &mut InputState, english: bool) {
+        let (zh, en, _, _) = self.details();
+        let label = if english { en } else { zh };
+        state.set_accessibility(
+            InputAccessibility::new(Some(Role::TextInput)).with_label(Some(label.into())),
+        );
+        state.on_context_menu(Rc::new(move |menu, caps, pos, w, cx| {
+            let menu = menu
+                .menu_with_disabled(
+                    if english { "Cut" } else { "剪切" },
+                    !caps.is_copyable() || !caps.is_editable(),
+                    Box::new(input::Cut),
+                )
+                .menu_with_disabled(
+                    if english { "Copy" } else { "复制" },
+                    !caps.is_copyable(),
+                    Box::new(input::Copy),
+                )
+                .menu_with_disabled(
+                    if english { "Paste" } else { "粘贴" },
+                    !caps.is_editable(),
+                    Box::new(input::Paste),
+                )
+                .separator()
+                .menu(
+                    if english { "Select All" } else { "全选" },
+                    Box::new(input::SelectAll),
+                );
+            let hwnd = Handle::new(w);
+            let window = w.window_handle();
+            // 退出 GPUI 事件回调后再进入 Win32 菜单循环，编辑命令交回当前输入框。
+            cx.spawn(async move |cx| {
+                if let Some(action) = hwnd.input_menu(menu, pos) {
+                    cx.update(move |app| {
+                        let _ = window.update(app, move |_, w, cx| w.dispatch_action(action, cx));
+                    });
+                }
+            })
+            .detach();
+        }));
+    }
+
     fn details(self) -> (&'static str, &'static str, u32, u32) {
         match self {
             Self::F1 => ("F1", "F1", 1, 100),
@@ -124,9 +166,20 @@ pub fn settings(
                 .map(|i| {
                     let value = i.initial(&cfg, a.w.max(64) as u32, a.h.max(64) as u32);
                     let input = cx.new(|cx| {
-                        InputState::new(w, cx)
+                        let mut state = InputState::new(w, cx)
                             .default_value(value.to_string())
-                            .validate(|s, _| s.len() <= 5 && s.bytes().all(|b| b.is_ascii_digit()))
+                            .validate(|s, _| s.len() <= 5 && s.bytes().all(|b| b.is_ascii_digit()));
+                        if PRESETS.contains(&i) || matches!(i, Field::Width | Field::Height) {
+                            state.set_text_align(TextAlign::Center, cx);
+                        }
+                        state.set_editor_style(InputEditorStyle {
+                            foreground: rgb(INK).into(),
+                            caret: rgb(INK).into(),
+                            selection: rgba(0x3985ec55).into(),
+                            ..Default::default()
+                        });
+                        i.localize(&mut state, cfg.english);
+                        state
                     });
                     cx.subscribe(&input, move |s, _, event: &InputEvent, cx| {
                         match event {
@@ -171,6 +224,17 @@ pub fn settings(
 }
 
 impl Customize {
+    fn set_language(&mut self, english: bool, w: &mut Window, cx: &mut Context<Self>) {
+        self.english = english;
+        w.set_window_title(self.label("GifCam GPUI · 设置", "GifCam GPUI · Settings"));
+        for (&field, input) in &self.inputs {
+            input.update(cx, |state, cx| {
+                field.localize(state, english);
+                cx.notify();
+            });
+        }
+    }
+
     fn label(&self, zh: &'static str, en: &'static str) -> &'static str {
         if self.english { en } else { zh }
     }
@@ -362,10 +426,7 @@ impl Customize {
                                     .child(name)
                                     .on_click(cx.listener(move |s, _, w, cx| {
                                         s.focus.focus(w, cx);
-                                        s.english = i == 1;
-                                        w.set_window_title(
-                                            s.label("GifCam GPUI · 设置", "GifCam GPUI · Settings"),
-                                        );
+                                        s.set_language(i == 1, w, cx);
                                         cx.notify();
                                     }))
                             }),
@@ -443,17 +504,27 @@ impl Customize {
                         )
                     })
                     .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.inputs[&i])
-                                .appearance(false)
-                                .bordered(false)
-                                .aria_label(prefix)
-                                .w_full()
-                                .px(px(4.))
-                                .font_family("Segoe UI")
-                                .text_size(px(14.))
-                                .when(preset || dimension, |input| input.text_center()),
-                        ),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .px(px(4.))
+                            .cursor_text()
+                            .font_family("Segoe UI")
+                            .text_size(px(14.))
+                            .line_height(rems(1.25))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |s, _, w, cx| {
+                                    if !w.default_prevented() && s.active != Some(i) {
+                                        s.inputs[&i].update(cx, |input, cx| input.focus(w, cx));
+                                        w.prevent_default();
+                                    }
+                                }),
+                            )
+                            .child(Input::new(&self.inputs[&i])),
                     )
                     .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(unit)),
             )
@@ -754,8 +825,7 @@ impl Customize {
                                 s.filter = cfg.gif.filter;
                                 &GIF_ORDER
                             } else {
-                                s.english = cfg.english;
-                                w.set_window_title("GifCam GPUI · 设置");
+                                s.set_language(cfg.english, w, cx);
                                 &RECORD_ORDER
                             };
                             for &i in fields {

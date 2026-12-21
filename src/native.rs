@@ -212,26 +212,78 @@ impl Handle {
         }
     }
     pub fn menu<T: Copy>(self, items: &[(Option<T>, String, bool)], anchor: f32) -> Option<T> {
+        let a = self.area();
+        let scale = unsafe { GetDpiForWindow(self.raw()) } as f32 / 96.;
+        let entries = items.iter().map(|(command, label, checked)| {
+            let flags = if command.is_none() {
+                MF_SEPARATOR
+            } else if *checked {
+                MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            (label.as_str(), flags)
+        });
+        let index = self.track_menu(
+            entries,
+            a.x + a.w + (8. * scale).round() as i32,
+            a.y + (anchor * scale).round() as i32,
+        )?;
+        items.get(index)?.0
+    }
+
+    pub fn input_menu(
+        self,
+        menu: gpui_base::input::NativeMenu,
+        pos: gpui::Point<gpui::Pixels>,
+    ) -> Option<Box<dyn gpui::Action>> {
+        use gpui_base::input::NativeMenuItem;
+        let client = self.client();
+        let scale = unsafe { GetDpiForWindow(self.raw()) } as f32 / 96.;
+        let entries = menu.items.iter().map(|item| match item {
+            NativeMenuItem::Separator => ("", MF_SEPARATOR),
+            NativeMenuItem::Action {
+                label, disabled, ..
+            } => (
+                label.as_ref(),
+                if *disabled { MF_GRAYED } else { MF_STRING },
+            ),
+        });
+        let index = self.track_menu(
+            entries,
+            client.x + (f32::from(pos.x) * scale).round() as i32,
+            client.y + (f32::from(pos.y) * scale).round() as i32,
+        )?;
+        match menu.items.into_iter().nth(index)? {
+            NativeMenuItem::Action {
+                action,
+                disabled: false,
+                ..
+            } => Some(action),
+            _ => None,
+        }
+    }
+
+    fn track_menu<'a>(
+        self,
+        entries: impl Iterator<Item = (&'a str, u32)>,
+        x: i32,
+        y: i32,
+    ) -> Option<usize> {
         unsafe {
             let m = CreatePopupMenu();
-            for (index, (command, label, checked)) in items.iter().enumerate() {
-                let flags = if command.is_none() {
-                    MF_SEPARATOR
-                } else if *checked {
-                    MF_CHECKED
-                } else {
-                    MF_STRING
-                };
+            if m.is_null() {
+                return None;
+            }
+            for (index, (label, flags)) in entries.enumerate() {
                 // Win32 保留 0 表示取消，命令编号只在弹出菜单期间使用。
                 AppendMenuW(m, flags, index + 1, wide(label).as_ptr());
             }
-            let a = self.area();
-            let scale = GetDpiForWindow(self.raw()) as f32 / 96.;
             let result = TrackPopupMenuEx(
                 m,
                 TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
-                a.x + a.w + (8. * scale).round() as i32,
-                a.y + (anchor * scale).round() as i32,
+                x,
+                y,
                 self.raw(),
                 null(),
             );
@@ -239,7 +291,7 @@ impl Handle {
                 self.consume_menu_dismissal();
             }
             DestroyMenu(m);
-            items.get((result as usize).checked_sub(1)?)?.0
+            (result as usize).checked_sub(1)
         }
     }
     // Windows 退出菜单循环后可能把用来取消菜单的按下消息留给原窗口。
