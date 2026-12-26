@@ -40,9 +40,7 @@ impl Options {
     fn new(cfg: &Settings, source: (u32, u32), alpha: bool) -> Result<Self> {
         let (w, h) = cfg.gif.size(source);
         ensure!(
-            w <= u16::MAX as u32
-                && h <= u16::MAX as u32
-                && u64::from(w) * u64::from(h) <= 100_000_000,
+            crate::frames::valid_canvas(w, h),
             "{} ({w} × {h})",
             crate::tr(
                 "GIF 画布过大，请降低缩放或放大比例",
@@ -299,7 +297,8 @@ fn index_frame(reader: &mut FrameReader, shot: &Shot, opt: Options) -> Result<In
 }
 
 fn tick(ms: u64, fps: u32) -> u64 {
-    (ms * fps as u64).div_ceil(1000)
+    // 累计时间直接折算采样数，兼容 60 FPS 下交替出现的 16、17 毫秒。
+    ((ms * u64::from(fps) + 500) / 1000).max(u64::from(ms != 0))
 }
 
 // 按导出时间轴跳过无需预编码的帧。
@@ -371,29 +370,43 @@ impl PreEncoder {
     }
 }
 
-// 以时间轴为准抽帧，静止段不展开成重复帧，末帧延时补齐原片总时长。
+// 记录每幅画面在 GIF 时间轴上的结束位置（百分之一秒），静止段只占一项。
 fn timeline(film: &[Shot], fps: u32) -> Vec<(usize, u64)> {
-    if film.iter().all(|s| s.ms >= 1000 / fps as u64) {
-        return film.iter().enumerate().map(|(i, s)| (i, s.ms)).collect();
+    let total = ((film.iter().map(|s| s.ms).sum::<u64>() + 5) / 10).max(1);
+    // 以最终可表示的时长向下取整帧数，短于一个采样周期时仍需保留首帧。
+    let rate = u64::from(fps);
+    let limit = (total * rate / 100).max(1);
+    // 只有原间隔均达到完整采样周期才保留原始节奏，不能将周期截断到整毫秒。
+    if film.len() as u64 <= limit && film.iter().all(|s| s.ms * rate >= 1000) {
+        let mut elapsed = 0;
+        return film
+            .iter()
+            .enumerate()
+            .map(|(i, shot)| {
+                elapsed += shot.ms;
+                (i, (elapsed + 5) / 10)
+            })
+            .collect();
     }
     let mut selected = Vec::with_capacity(film.len());
-    let (mut end, mut previous_tick, mut emitted) = (0, 0, 0);
+    let (mut end, mut previous_tick) = (0, 0);
     for (i, shot) in film.iter().enumerate() {
         end += shot.ms;
         let tick = tick(end, fps);
         if tick > previous_tick {
-            let until = (tick * 1000 + fps as u64 / 2) / fps as u64;
-            selected.push((i, until - emitted));
-            emitted = until;
+            let until = ((tick * 100 + rate / 2) / rate).min(total);
+            selected.push((i, until));
+            // 静止段跨过的采样点不占输出帧数，末尾仍有时间时允许保留下一幅画面。
+            if selected.len() as u64 == limit || until == total {
+                break;
+            }
             previous_tick = tick;
         }
     }
-    if selected.len() == film.len() {
-        for ((_, ms), shot) in selected.iter_mut().zip(film) {
-            *ms = shot.ms;
-        }
-    } else if let Some((_, ms)) = selected.last_mut() {
-        *ms = ms.saturating_sub(emitted - end).max(1);
+    if let Some((_, until)) = selected.last_mut() {
+        *until = total;
+    } else {
+        selected.push((0, total));
     }
     selected
 }
@@ -458,9 +471,8 @@ pub(super) fn write(
     let mut enc = Encoder::new(writer, w as u16, h as u16, &global.bytes)?;
     enc.set_repeat(Repeat::Infinite)?;
     let (mut elapsed, mut written) = (0u64, 0u64);
-    let mut write_block = |mut block: Block<'_>, end: u64| -> Result<()> {
-        // 合帧后按累计时间换算为百分之一秒，超过 GIF 单帧延时上限时拆分。
-        let target = ((end + 5) / 10).max(written + 1);
+    let mut write_block = |mut block: Block<'_>, target: u64| -> Result<()> {
+        // 合帧后超过 GIF 单帧延时上限时拆分。
         while written < target {
             progress.check()?;
             block.frame.delay = (target - written).min(u16::MAX as u64) as u16;
@@ -510,13 +522,13 @@ pub(super) fn write(
             .collect::<Result<Vec<_>>>()?;
         previous = images.last().map(|p| p.image.clone());
         // 延迟写入最后一帧，让跨批次的相同画面也能合并。
-        for (block, &(source_id, ms)) in blocks.into_iter().zip(chunk) {
+        for (block, &(source_id, until)) in blocks.into_iter().zip(chunk) {
             if let Some(block) = block
                 && let Some(last) = pending.replace(block)
             {
                 write_block(last, elapsed)?;
             }
-            elapsed += ms;
+            elapsed = until;
             progress.done.store(source_id + 1, Relaxed);
         }
     }

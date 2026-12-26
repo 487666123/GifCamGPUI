@@ -1,4 +1,7 @@
-use super::{toolbar, window_frame};
+use super::{
+    controls::{ButtonStyle, SplitLayout},
+    toolbar, window_frame,
+};
 use crate::{
     ENGLISH, Recorder,
     capture::CaptureMode,
@@ -79,7 +82,7 @@ impl Recorder {
                         DefaultFormat::Mp4 => tr("正在生成 MP4", "Preparing MP4"),
                     }
                 },
-                p.done.load(Relaxed) * 100 / self.film.len().max(1)
+                p.percent(self.film.len())
             )
         } else {
             self.status.clone()
@@ -124,7 +127,11 @@ impl Recorder {
         let mut add = |command: Option<Command>, text: &str, checked: bool| {
             items.push((command, text.to_string(), checked))
         };
-        let menu_formats = self.layout() == native::Layout::Frame
+        let frame = self.layout() == native::Layout::Frame;
+        let has_content = !self.film.is_empty();
+        // 空录制仍允许设置默认格式，宽悬浮条的下拉菜单也保留有效选项。
+        let menu_formats = frame
+            || !has_content
             || f32::from(w.viewport_size().width) < toolbar::FORMAT_SWITCH_MIN_WIDTH;
         if save {
             if menu_formats {
@@ -143,29 +150,35 @@ impl Recorder {
                     tr("默认保存为 MP4", "Save as MP4 by default"),
                     false,
                 );
-                add(None, "", false);
+                if frame || has_content {
+                    add(None, "", false);
+                }
             }
-            add(
-                Some(Command::Copy),
-                tr("复制到剪贴板", "Copy to clipboard"),
-                false,
-            );
-            if self.layout() == native::Layout::Frame {
+            if has_content {
+                add(
+                    Some(Command::Copy),
+                    tr("复制到剪贴板", "Copy to clipboard"),
+                    false,
+                );
+            }
+            if frame {
                 add(Some(Command::AutoCopy), auto_copy_label(), cfg.auto_copy);
             }
-            add(Some(Command::Profile), tr("帧统计", "Profile"), false);
-            add(None, "", false);
-            for (format, label) in [
-                (Output::Avi, tr("导出为 AVI…", "Export to AVI…")),
-                (Output::Mp4, tr("导出为 MP4…", "Export to MP4…")),
-                (Output::Gif, tr("导出为 GIF…", "Export to GIF…")),
-                (
-                    Output::Webp,
-                    tr("导出为 WebP 动图…", "Export animated WebP…"),
-                ),
-            ] {
-                if format != Output::from(cfg.default_format) {
-                    add(Some(Command::Save(format)), label, false);
+            if has_content {
+                add(Some(Command::Profile), tr("帧统计", "Profile"), false);
+                add(None, "", false);
+                for (format, label) in [
+                    (Output::Avi, tr("导出为 AVI…", "Export to AVI…")),
+                    (Output::Mp4, tr("导出为 MP4…", "Export to MP4…")),
+                    (Output::Gif, tr("导出为 GIF…", "Export to GIF…")),
+                    (
+                        Output::Webp,
+                        tr("导出为 WebP 动图…", "Export animated WebP…"),
+                    ),
+                ] {
+                    if format != Output::from(cfg.default_format) {
+                        add(Some(Command::Save(format)), label, false);
+                    }
                 }
             }
         } else {
@@ -342,7 +355,7 @@ impl Recorder {
             cx.stop_propagation();
             return;
         }
-        let keys = self.cfg.shortcuts;
+        let keys = self.effective_shortcuts();
         let pressed = shortcuts::from_stroke(&e.keystroke);
         if !keys.visibility.global && pressed == Some(keys.visibility.key) {
             self.toggle_visibility(cx);
@@ -450,24 +463,21 @@ impl Recorder {
     ) -> impl IntoElement {
         let disabled =
             !self.operation.idle() || (command == Command::Preview && self.film.is_empty());
-        sidebar_button(disabled)
-            .id(id)
+        ButtonStyle::Light
+            .apply(sidebar_button(disabled).id(id), !disabled)
             .child(
                 sidebar_content(icon, disabled, false)
                     .pr(sidebar_inset())
                     .child(div().flex_1().text_center().child(text)),
             )
             .when(!disabled, |d| {
-                d.cursor_pointer()
-                    .hover(|s| s.bg(rgb(0xe7f1ff)))
-                    .active(|s| s.bg(rgb(0xd4e5fb)))
-                    .on_click(cx.listener(move |s, _, w, cx| s.action(command, false, w, cx)))
+                d.on_click(cx.listener(move |s, _, w, cx| s.action(command, false, w, cx)))
             })
     }
     pub(super) fn split_button(
         &self,
         save: bool,
-        floating: bool,
+        layout: SplitLayout,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let recording = self.operation.recording();
@@ -488,32 +498,29 @@ impl Recorder {
             true => (Icon::Save, tr("保存", "Save")),
         };
         let accent = !save || exporting;
-        let bright = floating && accent && !disabled;
+        let floating = !matches!(layout, SplitLayout::Sidebar);
         let inner_radius = px(if floating { toolbar::ACTION_RADIUS } else { 4. });
-        let item = |id: &'static str, off: bool| {
-            if floating {
-                return toolbar::action_item(id, off);
-            }
-            div()
-                .id(id)
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(!off, |d| {
-                    d.hover(|s| s.bg(rgb(if accent { 0xffedf1 } else { 0xe7f1ff })))
-                        .active(|s| s.bg(rgb(if accent { 0xffd5df } else { 0xd4e5fb })))
-                        .cursor_pointer()
-                })
-        };
-        let button = if floating {
-            toolbar::action_button(toolbar::ACTION_WIDTH + MENU_WIDTH, disabled).when(bright, |d| {
-                d.bg(rgb(if recording { 0xc52447 } else { 0xe43155 }))
-            })
+        let style = if floating {
+            ButtonStyle::DarkAction
+        } else if accent {
+            ButtonStyle::LightAccent
         } else {
-            sidebar_button(disabled)
+            ButtonStyle::Light
+        };
+        let item = |id, off: bool| style.item(id, !off).h_full();
+        let button = match layout {
+            SplitLayout::Sidebar => sidebar_button(disabled),
+            SplitLayout::Toolbar => {
+                toolbar::action_button(toolbar::ACTION_WIDTH + MENU_WIDTH, disabled)
+            }
+            SplitLayout::Compact(side) => {
+                toolbar::action_button(side + MENU_WIDTH, disabled).h(px(side))
+            }
         };
         button
+            .when(floating && accent && !disabled, |d| {
+                d.bg(rgb(if recording { 0xc52447 } else { 0xe43155 }))
+            })
             .when(!floating && !save && recording, |d| {
                 d.border_color(rgb(0xeb4362)).bg(rgb(0xffe6eb))
             })
@@ -537,7 +544,9 @@ impl Recorder {
                 .flex_1()
                 .rounded_l(inner_radius)
                 .when(floating, |d| {
-                    toolbar::action_content(d, icon, text, disabled)
+                    d.gap(px(5.))
+                        .child(icon.draw(16., if disabled { 0x8993a3 } else { 0xffffff }))
+                        .when(matches!(layout, SplitLayout::Toolbar), |d| d.child(text))
                 })
                 .when(!floating, |d| {
                     d.child(
@@ -654,7 +663,7 @@ fn capture_frame(shape: Option<WindowShape>, color: u32) -> impl IntoElement {
 impl Render for Recorder {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.main_hwnd
-            .print_screen(self.cfg.shortcuts.local_print_screen(), window, cx);
+            .print_screen(self.effective_shortcuts().local_print_screen(), window, cx);
         if self.layout() == native::Layout::Frame {
             self.main_hwnd.shape(&mut self.shape, native::Layout::Frame);
         }
@@ -772,8 +781,8 @@ impl Render for Recorder {
                         .flex()
                         .flex_col()
                         .justify_start()
-                        .child(self.split_button(false, false, cx))
-                        .child(self.split_button(true, false, cx))
+                        .child(self.split_button(false, SplitLayout::Sidebar, cx))
+                        .child(self.split_button(true, SplitLayout::Sidebar, cx))
                         .child(
                             div()
                                 .flex_grow(1.)

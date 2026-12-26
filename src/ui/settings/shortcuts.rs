@@ -1,4 +1,4 @@
-use super::{ACCENT, Customize, INK, LINE, MUTED};
+use super::{ACCENT, Customize, INK, LINE, MUTED, Page};
 use crate::{
     icons::Icon,
     shortcuts::{Binding, from_stroke},
@@ -15,6 +15,12 @@ pub(super) enum Slot {
     New,
     Save,
     Preview,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ShortcutError {
+    Unsupported,
+    Unavailable(Binding),
 }
 
 impl Customize {
@@ -68,13 +74,7 @@ impl Customize {
             self.focus.focus(w, cx);
         } else {
             self.capturing = Some(slot);
-            self.shortcut_error = Some(
-                self.label(
-                    "该按键已保留或不支持，请换一个组合。按 Esc 取消。",
-                    "Reserved or unsupported key. Try another or press Esc.",
-                )
-                .into(),
-            );
+            self.shortcut_error = Some(ShortcutError::Unsupported);
         }
     }
 
@@ -150,24 +150,16 @@ impl Customize {
                 }
             }))
             .on_click(cx.listener(move |s, _, w, cx| s.start_capture(slot, w, cx)));
-        let global = div()
-            .id(("global", i))
-            .track_focus(&self.global_focus[i])
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap(px(6.))
-            .w(px(90.))
-            .h(px(34.))
-            .rounded(px(7.))
-            .border_1()
-            .border_color(transparent_black())
-            .cursor_pointer()
-            .hover(|d| d.bg(rgb(0xf3f6fa)))
-            .focus(|d| d.border_color(rgb(ACCENT)))
-            .child(Self::checkbox(binding.global))
-            .child(self.label("全局", "Global"))
-            .on_click(cx.listener(move |s, _, w, cx| s.toggle_global(slot, w, cx)));
+        let global = Self::checkbox(
+            ("global", i),
+            &self.global_focus[i],
+            binding.global,
+            self.label("全局", "Global"),
+        )
+        .justify_center()
+        .w(px(90.))
+        .h(px(34.))
+        .on_click(cx.listener(move |s, _, w, cx| s.toggle_global(slot, w, cx)));
         div()
             .flex()
             .items_center()
@@ -177,35 +169,39 @@ impl Customize {
             .child(global)
     }
 
-    pub(super) fn shortcut_options(&self, cx: &mut Context<Self>) -> Div {
-        let error = self.shortcut_error.as_deref().or_else(|| {
-            if self.shortcuts.has_conflicts() {
-                Some(self.label(
-                    "每个操作需要使用不同的快捷键。",
-                    "Choose a different shortcut for each action.",
-                ))
-            } else if !self.shortcuts.valid() {
-                Some(self.label(
-                    "快捷键与保留按键冲突，请换一个组合。",
-                    "A shortcut conflicts with a reserved key. Choose another combination.",
-                ))
-            } else {
-                None
+    fn shortcut_message(&self) -> Option<SharedString> {
+        let message = match self.shortcut_error {
+            Some(ShortcutError::Unsupported) => self.label(
+                "该按键已保留或不支持，请换一个组合。按 Esc 取消。",
+                "Reserved or unsupported key. Try another or press Esc.",
+            ),
+            Some(ShortcutError::Unavailable(binding)) => {
+                let reason = self.label(
+                    "全局快捷键不可用，请换一个组合或取消勾选「全局」。",
+                    "Unavailable. Choose another shortcut or turn off Global.",
+                );
+                return Some(format!("{}: {reason}", binding.name()).into());
             }
-        });
+            None if self.shortcuts.has_conflicts() => self.label(
+                "每个操作需要使用不同的快捷键。",
+                "Choose a different shortcut for each action.",
+            ),
+            None if !self.shortcuts.valid() => self.label(
+                "快捷键与保留按键冲突，请换一个组合。",
+                "A shortcut conflicts with a reserved key. Choose another combination.",
+            ),
+            None => return None,
+        };
+        Some(message.into())
+    }
+
+    pub(super) fn shortcut_options(&self, cx: &mut Context<Self>) -> Div {
         Self::page()
             .gap(px(6.))
             .line_height(px(17.))
-            .child(self.shortcut_row(Slot::Record, cx))
-            .child(self.shortcut_row(Slot::Resume, cx))
-            .child(self.shortcut_row(Slot::Select, cx))
-            .child(self.shortcut_row(Slot::Visibility, cx))
-            .child(self.shortcut_row(Slot::Border, cx))
-            .child(self.shortcut_row(Slot::New, cx))
-            .child(self.shortcut_row(Slot::Save, cx))
-            .child(self.shortcut_row(Slot::Preview, cx))
-            .child(if let Some(message) = error {
-                div().text_size(px(12.)).text_color(rgb(ACCENT)).child(message.to_owned())
+            .children(Page::shortcut_slots().map(|slot| self.shortcut_row(slot, cx)))
+            .child(if let Some(message) = self.shortcut_message() {
+                div().text_size(px(12.)).text_color(rgb(ACCENT)).child(message)
             } else {
                 Self::hint(self.label(
                     "空格重新录制或停止。「继续」会追加到原录制末尾。",

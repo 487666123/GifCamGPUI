@@ -557,7 +557,8 @@ impl Render for Preview {
                 } else if !e.is_held
                     && let Some(key) = crate::shortcuts::from_stroke(&e.keystroke)
                     && owner.read(cx).is_ok_and(|s| {
-                        !s.cfg.shortcuts.save.global && s.cfg.shortcuts.save.key == key
+                        let save = s.effective_shortcuts().save;
+                        !save.global && save.key == key
                     })
                 {
                     cx.defer(move |cx| {

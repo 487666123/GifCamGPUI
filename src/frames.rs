@@ -41,6 +41,50 @@ pub fn dimensions(film: &[Shot]) -> (u32, u32) {
         .fold((0, 0), |(w, h), s| (w.max(s.w), h.max(s.h)))
 }
 
+pub(crate) fn valid_canvas(w: u32, h: u32) -> bool {
+    (1..=65535).contains(&w)
+        && (1..=65535).contains(&h)
+        && u64::from(w) * u64::from(h) <= 100_000_000
+}
+
+// 导出时各帧共用最大宽度和最大高度，两者可能来自不同录制段。
+pub(crate) fn capture_canvas(
+    cfg: &Settings,
+    (w, h): (u32, u32),
+    width: i32,
+    height: i32,
+) -> Result<(u32, u32)> {
+    ensure!(
+        width > 0 && height > 0,
+        "{}",
+        crate::tr("请扩大录制区域", "Enlarge the capture area")
+    );
+    let canvas = (w.max(width as u32), h.max(height as u32));
+    // 首段允许先录制再调整缩放。续录或窗口变大时，保护原本可按默认格式保存的内容。
+    if w > 0 && canvas != (w, h) && cfg.fits_output((w, h)) && !cfg.fits_output(canvas) {
+        anyhow::bail!(
+            "{} × {}: {}",
+            canvas.0,
+            canvas.1,
+            crate::tr(
+                "合并后的画布超过当前导出尺寸限制，已保留原片。请降低导出缩放后续录。",
+                "The combined canvas exceeds the current export dimensions. Existing frames were kept. Reduce export scale before resuming."
+            )
+        );
+    }
+    ensure!(
+        valid_canvas(canvas.0, canvas.1),
+        "{} × {}: {}",
+        canvas.0,
+        canvas.1,
+        crate::tr(
+            "合并画布过大，已停止录制。已有内容仍可保存，请缩小录制区域后继续。",
+            "Combined canvas too large. Recording stopped. Save the existing frames or continue with a smaller area."
+        )
+    );
+    Ok(canvas)
+}
+
 pub fn memory(film: &[Shot]) -> usize {
     film.iter().map(Shot::memory).sum()
 }
@@ -55,7 +99,7 @@ pub fn open(path: &Path, cfg: &Settings) -> Result<Film> {
     let decoder = GifDecoder::new(BufReader::new(fs::File::open(path)?))?;
     let (w, h) = decoder.dimensions();
     ensure!(
-        w as u64 * h as u64 <= 100_000_000,
+        valid_canvas(w, h),
         "{}",
         crate::tr("GIF 画布过大", "GIF canvas too large")
     );

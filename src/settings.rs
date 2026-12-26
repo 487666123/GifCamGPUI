@@ -109,6 +109,10 @@ pub struct WebpSettings {
     pub lossless: bool,
 }
 
+impl WebpSettings {
+    pub const MAX_SIDE: u32 = 16383;
+}
+
 impl Default for WebpSettings {
     fn default() -> Self {
         Self {
@@ -157,6 +161,10 @@ impl Default for Mp4Settings {
 
 impl Mp4Settings {
     pub const AUDIO_RATES: [u32; 5] = [0, 96, 128, 160, 192];
+
+    pub fn valid_size((w, h): (u32, u32)) -> bool {
+        w.max(h) <= 3840 && w.min(h) <= 2160
+    }
 
     // H.264 的 4:2:0 输入要求偶数宽高，极小画面补足一个宏块。
     pub fn size(&self, source: (u32, u32)) -> (u32, u32) {
@@ -307,6 +315,15 @@ impl Settings {
         }
     }
 
+    pub fn fits_output(&self, source: (u32, u32)) -> bool {
+        let (w, h) = self.output_size(source);
+        match self.default_format {
+            DefaultFormat::Gif => crate::frames::valid_canvas(w, h),
+            DefaultFormat::Webp => w.max(h) <= WebpSettings::MAX_SIDE,
+            DefaultFormat::Mp4 => Mp4Settings::valid_size((w, h)),
+        }
+    }
+
     pub fn same_output(&self, other: &Self) -> bool {
         self.default_format == other.default_format
             && match self.default_format {
@@ -355,8 +372,7 @@ impl Settings {
             cfg.limit_mb = Self::automatic_limit_mb();
         }
         if let Some(value) = shortcuts {
-            // 手工修改的无效快捷键只重置本页，不影响录制和导出配置。
-            cfg.shortcuts = Shortcuts::decode(value).unwrap_or_default();
+            cfg.shortcuts = Shortcuts::decode(value);
         } else if let Some(serde_json::Value::Bool(global)) = legacy_global {
             cfg.shortcuts.record.global = global;
         }

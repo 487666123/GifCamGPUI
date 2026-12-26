@@ -1,8 +1,9 @@
-mod window;
+mod screen;
+mod wgc;
 
 use crate::{
     encode,
-    frames::{Film, FrameWriter, memory},
+    frames::{Film, FrameWriter, capture_canvas, dimensions, memory},
     native::{Area, Handle, Surface, TargetWindow},
     settings::Settings,
 };
@@ -38,11 +39,6 @@ pub enum CaptureSource {
 
 impl Surface {
     fn grab(&mut self, a: Area, cursor: bool) -> Result<&[u8]> {
-        ensure!(
-            a.w > 0 && a.h > 0,
-            "{}",
-            crate::tr("请扩大录制区域", "Enlarge the capture area")
-        );
         if self.size() != (a.w, a.h) {
             *self = Self::new(a.w, a.h)?;
         }
@@ -103,8 +99,15 @@ impl Surface {
 
 pub type RecordingResult = oneshot::Receiver<(Film, Result<()>)>;
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum StartMode {
+    Fresh,
+    Append,
+}
+
 pub struct Recording {
     pub source: CaptureSource,
+    mode: StartMode,
     previous: Duration,
     first: Arc<OnceLock<Instant>>,
     pub count: Arc<AtomicUsize>,
@@ -115,6 +118,10 @@ pub struct Recording {
 }
 
 impl Recording {
+    pub fn replacing_previous(&self) -> bool {
+        self.mode == StartMode::Fresh && self.count.load(Relaxed) != 0
+    }
+
     // 帧数和时长都累计已有录制。等待采集首帧和两段之间的停顿不计时。
     pub fn elapsed(&self) -> Duration {
         self.stopped_at.unwrap_or_else(|| {
@@ -128,6 +135,7 @@ impl Recording {
 
     pub fn start(
         source: CaptureSource,
+        mode: StartMode,
         cfg: Settings,
         mut film: Film,
         cache: encode::FrameCache,
@@ -154,11 +162,16 @@ impl Recording {
                     duration,
                     &mut film.audio,
                 );
-                let res = res.and(audio);
+                let res = match (res, audio) {
+                    (Err(video), Err(audio)) => Err(anyhow::anyhow!("{video:#}\n{audio:#}")),
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                    _ => Ok(()),
+                };
                 let _ = tx.send((film, res));
             })?;
         let recording = Self {
             source,
+            mode,
             previous: Duration::from_millis(offset),
             first,
             count,
@@ -198,54 +211,116 @@ fn record(
     first: &OnceLock<Instant>,
 ) -> Result<()> {
     let period = Duration::from_secs_f64(1. / cfg.capture_fps() as f64);
-    let _timer = (cfg.capture_fps() > 60
+    let _timer = (cfg.capture_fps() >= 60
         && unsafe { windows::Win32::Media::timeBeginPeriod(1) } == 0)
         .then(|| CaptureTimer);
-    let mut surface = Surface::default();
-    let mut window = match source {
-        CaptureSource::Window(target) => Some((
-            target,
-            window::WindowCapture::start(target, cfg.cursor)
-                .context(crate::tr("无法启动窗口录制", "Cannot start window capture"))?,
-        )),
-        _ => None,
-    };
     let mut encoder = encode::PreEncoder::new(film, cache.clone());
     let mut used = memory(film);
     let mut writer = FrameWriter::new(cfg.disk, film.last())?;
-    let mut next = Instant::now();
-    let waiting_since = next;
     let mut last_ms = 0;
     let mut base = film.last().map_or(0, |f| f.ms);
-    loop {
-        let now = Instant::now();
-        let (w, h, buf) = if let Some((target, capture)) = &mut window {
-            if !target.available() {
+    let result = capture_loop(
+        source,
+        cfg,
+        rx,
+        period,
+        dimensions(film),
+        |now, size, buf| {
+            let shot = writer.store(size, buf, period.as_millis() as u64, false)?;
+            if let Some(shot) = &shot {
+                used += shot.memory();
+                ensure!(
+                    cfg.disk || used <= cfg.limit_mb * 1048576,
+                    "{} MB: {}",
+                    cfg.limit_mb,
+                    crate::tr(
+                        "已达到帧内存上限，录制已停止。可以保存已有内容，或切换到硬盘缓存后续录。",
+                        "Recording stopped at the frame memory limit. Save now or switch to disk storage to continue."
+                    )
+                );
+                cache.resize(cfg, used);
+            }
+            // 写入成功才启动本段计时。收到相同画面仍需计时，没收到画面则不动原片。
+            let start = *first.get_or_init(|| now);
+            if let Some(shot) = shot {
+                // 按累计毫秒求差，避免逐帧截断造成音画错位。
+                let elapsed = now.duration_since(start).as_millis() as u64;
+                if let Some(s) = film.shots.last_mut() {
+                    s.ms = base + elapsed - last_ms;
+                }
+                encoder.warm(film, cfg);
+                film.shots.push(shot);
+                count.store(film.len(), Relaxed);
+                last_ms = elapsed;
+                base = 0;
+            }
+            Ok(())
+        },
+    );
+    // 无论正常停录还是超限、捕获异常，都为已接收的末帧补齐时长。
+    if let Some(start) = first.get()
+        && let Some(s) = film.shots.last_mut()
+    {
+        let end = result.as_ref().copied().unwrap_or_else(|_| Instant::now());
+        let elapsed = end.duration_since(*start).as_millis() as u64;
+        s.ms = base + (elapsed - last_ms).max(period.as_millis().min(10) as u64);
+        encoder.warm(film, cfg);
+    }
+    result.map(|_| ())
+}
+
+fn capture_loop(
+    source: CaptureSource,
+    cfg: &Settings,
+    rx: mpsc::Receiver<()>,
+    period: Duration,
+    mut canvas: (u32, u32),
+    mut accept: impl FnMut(Instant, (u32, u32), &[u8]) -> Result<()>,
+) -> Result<Instant> {
+    let mut screen = screen::ScreenCapture::default();
+    let mut window = None;
+    let mut next = Instant::now();
+    let mut since = next;
+    let mut waiting = false;
+    let stopped = || !matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+    while !stopped() {
+        if let CaptureSource::Window(target) = source {
+            if window.is_some() && !target.available() {
                 break;
             }
-            let Some(sample) = capture.grab()? else {
+            if window.is_none() {
+                window = Some(
+                    wgc::Capture::start(wgc::Target::Window(target), cfg.cursor, cfg.capture_fps())
+                        .context(crate::tr("无法启动窗口录制", "Cannot start window capture"))?,
+                );
+                since = Instant::now();
+                next = since;
+                waiting = true;
+            }
+            let capture = window.as_mut().context("WGC session")?;
+            if let Some((w, h)) = capture.grab(0)? {
+                if stopped() {
+                    break;
+                }
+                canvas = capture_canvas(cfg, canvas, w, h)?;
+                since = Instant::now();
+                waiting = false;
+                accept(since, (w as u32, h as u32), capture.pixels())?;
+            } else if waiting {
                 ensure!(
-                    first.get().is_some() || waiting_since.elapsed() < Duration::from_secs(5),
+                    since.elapsed() < Duration::from_secs(5),
                     "{}",
                     crate::tr(
                         "未收到窗口画面，请还原或重新选择窗口。",
                         "No frames received. Restore or reselect the window."
                     )
                 );
-                if !matches!(
-                    rx.recv_timeout(if first.get().is_some() {
-                        period
-                    } else {
-                        Duration::from_millis(5)
-                    }),
-                    Err(RecvTimeoutError::Timeout)
-                ) {
-                    break;
-                }
-                next = Instant::now();
+            } else if since.elapsed() >= Duration::from_secs(10) {
+                // 静止窗口可能没有更新。先释放旧会话，再要求新会话提供首帧；
+                // 即使像素完全相同也视为正常，绝不按去重后的帧数判断停帧。
+                window = None;
                 continue;
-            };
-            sample
+            }
         } else {
             let a = match source {
                 CaptureSource::Frame(hwnd) if hwnd.minimized() => break,
@@ -253,34 +328,20 @@ fn record(
                 CaptureSource::Screen(area) => area,
                 CaptureSource::Window(_) => unreachable!(),
             };
-            (a.w, a.h, surface.grab(a, cfg.cursor)?)
+            let size = capture_canvas(cfg, canvas, a.w, a.h)?;
+            if let Some(buf) = screen.grab(a, cfg)? {
+                if stopped() {
+                    break;
+                }
+                canvas = size;
+                accept(Instant::now(), (a.w as u32, a.h as u32), buf)?;
+            }
+        }
+        next += if waiting {
+            Duration::from_millis(5)
+        } else {
+            period
         };
-        // 先把整段经过时间换算成毫秒，再求差，避免每帧截断导致音画逐渐错位。
-        let elapsed = now.duration_since(*first.get_or_init(|| now)).as_millis() as u64;
-        if let Some(s) = film.shots.last_mut() {
-            s.ms = base + elapsed - last_ms;
-        }
-        if let Some(shot) =
-            writer.store((w as u32, h as u32), buf, period.as_millis() as u64, false)?
-        {
-            used += shot.memory();
-            cache.resize(cfg, used);
-            ensure!(
-                cfg.disk || used <= cfg.limit_mb * 1048576,
-                "{} MB: {}",
-                cfg.limit_mb,
-                crate::tr(
-                    "已达到帧内存上限，录制已停止。可以保存已有内容，或切换到硬盘缓存后续录。",
-                    "Recording stopped at the frame memory limit. Save now or switch to disk storage to continue."
-                )
-            );
-            encoder.warm(film, cfg);
-            film.shots.push(shot);
-            count.store(film.len(), Relaxed);
-            last_ms = elapsed;
-            base = 0;
-        }
-        next += period;
         let end = Instant::now();
         if next < end {
             next = end;
@@ -290,12 +351,6 @@ fn record(
             _ => break,
         }
     }
-    if let Some(start) = first.get()
-        && let Some(s) = film.shots.last_mut()
-    {
-        s.ms = base
-            + (start.elapsed().as_millis() as u64 - last_ms).max(period.as_millis().min(10) as u64);
-    }
-    encoder.warm(film, cfg);
-    Ok(())
+    // 关闭 WGC 和释放显存可能耗时，停录时间要在资源析构前取。
+    Ok(Instant::now())
 }

@@ -9,7 +9,7 @@ use windows_sys::Win32::{
             TTM_SETDELAYTIME, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
         },
         HiDpi::GetDpiForWindow,
-        Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture},
+        Input::KeyboardAndMouse::{GetCapture, ReleaseCapture},
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
     },
@@ -166,18 +166,26 @@ unsafe extern "system" fn toolbar_proc(
     buttons: usize,
 ) -> LRESULT {
     unsafe {
+        let draggable = |x, y| PtInRegion(buttons as HRGN, x, y) == 0;
         match msg {
-            WM_LBUTTONDOWN
-                if PtInRegion(buttons as HRGN, lp as i16 as i32, (lp >> 16) as i16 as i32) == 0 =>
-            {
-                let dpi = GetDpiForWindow(hwnd).max(1) as usize;
-                if SetWindowSubclass(hwnd, Some(drag_proc), dpi, lp as usize) != 0 {
-                    SetCapture(hwnd);
-                    if GetCapture() == hwnd {
-                        return 0;
-                    }
-                    RemoveWindowSubclass(hwnd, Some(drag_proc), dpi);
+            WM_SETCURSOR if wp == hwnd as usize && lp as u16 == HTCLIENT as u16 => {
+                let mut p = POINT::default();
+                if GetCursorPos(&mut p) != 0
+                    && ScreenToClient(hwnd, &mut p) != 0
+                    && draggable(p.x, p.y)
+                {
+                    SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+                    return 1;
                 }
+            }
+            WM_LBUTTONDOWN if draggable(lp as i16 as i32, (lp >> 16) as i16 as i32) => {
+                let dpi = GetDpiForWindow(hwnd).max(1) as usize;
+                // 让 GPUI 先处理输入框外点击并捕获鼠标，拖动期间仅接管移动消息。
+                let result = DefSubclassProc(hwnd, msg, wp, lp);
+                if GetCapture() == hwnd {
+                    SetWindowSubclass(hwnd, Some(drag_proc), dpi, lp as usize);
+                }
+                return result;
             }
             WM_NCDESTROY => {
                 RemoveWindowSubclass(hwnd, Some(toolbar_proc), id);
@@ -238,11 +246,8 @@ unsafe extern "system" fn drag_proc(
             }
             WM_LBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE | WM_NCDESTROY => {
                 RemoveWindowSubclass(hwnd, Some(drag_proc), start_dpi);
-                if GetCapture() == hwnd {
+                if msg != WM_LBUTTONUP && GetCapture() == hwnd {
                     ReleaseCapture();
-                }
-                if msg == WM_LBUTTONUP {
-                    return 0;
                 }
             }
             _ => {}

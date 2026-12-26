@@ -2,7 +2,7 @@ use crate::{native::Com, settings::AudioSource, tr};
 use anyhow::{Context, Result, ensure};
 use std::{
     fs::File,
-    io::{Seek, SeekFrom, Write},
+    io::{ErrorKind, Seek, SeekFrom, Write},
     os::windows::fs::FileExt,
     sync::{
         Arc,
@@ -56,9 +56,44 @@ pub struct Clip {
     mixed: bool,
 }
 
+struct Track {
+    file: File,
+    frames: u64,
+}
+
+impl Track {
+    fn write(&mut self, at: u64, pcm: &[u8]) -> std::io::Result<()> {
+        // 时间戳回退时跳过重叠部分，避免短写破坏已经录好的样本。
+        let overlap = self.frames.saturating_sub(at);
+        if overlap >= (pcm.len() / BLOCK) as u64 {
+            return Ok(());
+        }
+        let mut pcm = &pcm[overlap as usize * BLOCK..];
+        let mut pos = (at + overlap) * BLOCK as u64;
+        self.file.seek(SeekFrom::Start(pos))?;
+        while !pcm.is_empty() {
+            let n = match self.file.write(pcm) {
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            pos += n as u64;
+            // 只允许导出完整的双声道帧，后续写入失败时忽略残缺尾部。
+            let end = pos / BLOCK as u64;
+            if end > at {
+                self.frames = end;
+            }
+            pcm = &pcm[n..];
+        }
+        Ok(())
+    }
+}
+
 struct Worker {
+    name: &'static str,
     stop: mpsc::Sender<()>,
-    task: JoinHandle<Result<File>>,
+    task: JoinHandle<(Track, Result<()>)>,
 }
 
 pub struct Capture {
@@ -68,6 +103,15 @@ pub struct Capture {
 }
 
 impl Capture {
+    fn failure(name: &str, kept: bool, error: impl std::fmt::Display) -> String {
+        let status = if kept {
+            tr("已保留有效录音", "Recorded audio kept")
+        } else {
+            tr("本段无有效录音", "No usable audio for this segment")
+        };
+        format!("{name}: {error:#} ({status})")
+    }
+
     pub fn start(source: AudioSource, level: &Level) -> Self {
         let epoch = Instant::now();
         let mut capture = Self {
@@ -83,15 +127,26 @@ impl Capture {
             let (ready, wait) = mpsc::channel();
             let name = device.label(crate::ENGLISH.load(std::sync::atomic::Ordering::Relaxed));
             let level = level.clone();
-            match thread::Builder::new().name("wasapi".into()).spawn(move || {
-                listen(device == AudioSource::System, epoch, rx, ready, &level).context(name)
+            match tempfile::tempfile().and_then(|file| {
+                thread::Builder::new().name("wasapi".into()).spawn(move || {
+                    let mut track = Track { file, frames: 0 };
+                    let result = listen(
+                        device == AudioSource::System,
+                        epoch,
+                        rx,
+                        ready,
+                        &level,
+                        &mut track,
+                    );
+                    (track, result)
+                })
             }) {
                 Ok(task) => {
-                    capture.workers.push(Worker { stop, task });
+                    capture.workers.push(Worker { name, stop, task });
                     // 两端使用同一时钟，设备准备完再开始采集第一帧。
                     let _ = wait.recv_timeout(Duration::from_secs(1));
                 }
-                Err(e) => capture.errors.push(format!("{name}: {e}")),
+                Err(e) => capture.errors.push(Self::failure(name, false, e)),
             }
         }
         capture
@@ -107,38 +162,61 @@ impl Capture {
         for worker in &self.workers {
             let _ = worker.stop.send(());
         }
-        let mut files = Vec::new();
+        let skip = first.map_or(0, |t| samples(t.saturating_duration_since(self.epoch)));
+        let start = samples(Duration::from_millis(offset));
+        let length = if first.is_some() {
+            samples(Duration::from_millis(duration))
+        } else {
+            0
+        };
+        let previous = clips.len();
         for worker in self.workers {
-            match worker.task.join() {
-                Ok(Ok(file)) => files.push(file),
-                Ok(Err(e)) => self.errors.push(format!("{e:#}")),
-                Err(_) => self
-                    .errors
-                    .push(tr("音频线程中断", "Audio thread stopped").into()),
+            let Ok((track, result)) = worker.task.join() else {
+                self.errors.push(Self::failure(
+                    worker.name,
+                    false,
+                    tr("音频线程中断", "Audio thread stopped"),
+                ));
+                continue;
+            };
+            // 正常结束的回环端点可能一直静音；异常时仅保留首帧之后有效的部分。
+            let usable = if let Err(e) = result {
+                let usable = length.min(track.frames.saturating_sub(skip));
+                self.errors.push(Self::failure(worker.name, usable > 0, e));
+                usable
+            } else {
+                length
+            };
+            if usable > 0 {
+                clips.push(Clip {
+                    file: Arc::new(track.file),
+                    start,
+                    end: start + usable,
+                    skip,
+                    mixed: false,
+                });
             }
         }
-        if let Some(first) = first
-            && duration > 0
-        {
-            let skip = samples(first.saturating_duration_since(self.epoch));
-            let mixed = files.len() > 1;
-            for file in files {
-                clips.push(Clip {
-                    file: Arc::new(file),
-                    start: offset * u64::from(RATE) / 1000,
-                    end: (offset + duration) * u64::from(RATE) / 1000,
-                    skip,
-                    mixed,
-                });
+        // 只混合本段两路重叠的部分，较长一路的剩余声音按原音量播放。
+        if let [a, b] = &mut clips[previous..] {
+            a.mixed = true;
+            b.mixed = true;
+            let (short, long) = if a.end <= b.end { (a, b) } else { (b, a) };
+            if short.end < long.end {
+                let tail = Clip {
+                    start: short.end,
+                    skip: skip + (short.end - start),
+                    mixed: false,
+                    ..long.clone()
+                };
+                long.end = short.end;
+                clips.push(tail);
             }
         }
         ensure!(
             self.errors.is_empty(),
             "{}\n{}",
-            tr(
-                "以下声音未能录制，已保留画面：",
-                "Video kept. Failed to record:"
-            ),
+            tr("录音异常：", "Audio recording errors:"),
             self.errors.join("\n")
         );
         Ok(())
@@ -155,9 +233,9 @@ fn listen(
     stop: mpsc::Receiver<()>,
     ready: mpsc::Sender<()>,
     level: &Level,
-) -> Result<File> {
+    track: &mut Track,
+) -> Result<()> {
     let _com = Com::init()?;
-    let mut file = tempfile::tempfile()?;
     unsafe {
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let device = devices
@@ -213,13 +291,15 @@ fn listen(
                 {
                     let bytes = std::slice::from_raw_parts(data, count as usize * BLOCK);
                     level.observe(bytes);
-                    file.seek(SeekFrom::Start(written * BLOCK as u64))
-                        .and_then(|_| file.write_all(bytes))
+                    track
+                        .write(written, bytes)
+                        .context(tr("音频写入失败", "Failed to write audio"))
                 } else {
                     Ok(())
                 };
-                reader.ReleaseBuffer(count)?;
+                let released = reader.ReleaseBuffer(count);
                 result?;
+                released?;
                 written += u64::from(count);
             }
             if ending {
@@ -228,7 +308,7 @@ fn listen(
         }
         client.Stop()?;
     }
-    Ok(file)
+    Ok(())
 }
 
 // 导出按时间顺序读取。未录音的片段补静音，两路同时存在时等权混音。

@@ -23,6 +23,7 @@ pub enum Icon {
     Window,
     Gauge,
     Size,
+    Select,
     BorderOnly,
     Memory,
     Settings,
@@ -61,6 +62,9 @@ impl Icon {
                 "M5 4h14a2.5 2.5 0 0 1 2.5 2.5v11A2.5 2.5 0 0 1 19 20H5a2.5 2.5 0 0 1-2.5-2.5v-11A2.5 2.5 0 0 1 5 4ZM2.5 9h19M6 6.5h.1M9 6.5h.1"
             }
             Self::Gauge => "M3.5 18a10 10 0 1 1 17 0h-17ZM12 14l5-6M5.5 11h1M12 6v1M8 8l.7.7",
+            Self::Select => {
+                "M3 7V5a2 2 0 0 1 2-2h2m4 0h2m4 0h2a2 2 0 0 1 2 2v2M3 11v2m0 4v2a2 2 0 0 0 2 2h2M21 11v1M11 21h1M11 11l10 4-4 2-2 4Z"
+            }
             Self::BorderOnly => {
                 "M3 9V6a2 2 0 0 1 2-2h3m8 0h3a2 2 0 0 1 2 2v3m0 6v3a2 2 0 0 1-2 2h-3M8 20H5a2 2 0 0 1-2-2v-3M11 4h2m-2 16h2M3 12h.1M21 12h.1"
             }

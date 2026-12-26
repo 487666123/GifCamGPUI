@@ -14,7 +14,7 @@ use std::{
     io::{Read, Write},
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
     },
 };
@@ -80,9 +80,36 @@ pub struct Report {
 pub struct Progress {
     pub cancel: AtomicBool,
     pub done: AtomicUsize,
+    phase: Mutex<Phase>,
+}
+
+// 保存请求可能在后台生成期间加入，共用进度时给文件复制预留最后一段。
+const PREPARE_PERCENT: usize = 90;
+
+#[derive(Default)]
+enum Phase {
+    #[default]
+    Encoding,
+    Preparing,
+    Saving(usize),
 }
 
 impl Progress {
+    pub fn percent(&self, total_frames: usize) -> usize {
+        let phase = self.phase.lock().unwrap();
+        let limit = match *phase {
+            Phase::Encoding => 100,
+            Phase::Preparing => PREPARE_PERCENT,
+            Phase::Saving(percent) => return percent,
+        };
+        let frames = self.done.load(Relaxed).min(total_frames);
+        (frames as u128 * limit as u128 / total_frames.max(1) as u128) as usize
+    }
+
+    pub fn reserve_copy(&self) {
+        *self.phase.lock().unwrap() = Phase::Preparing;
+    }
+
     fn check(&self) -> Result<()> {
         ensure!(
             !self.cancel.load(Relaxed),
@@ -154,6 +181,18 @@ impl EncodedFile {
     }
 
     pub fn save(&self, path: &Path, progress: &Progress) -> Result<Arc<Report>> {
+        progress.check()?;
+        // 成品已就绪时调用者传入新进度，复制独占 0～100%；否则接续后台生成。
+        let base = {
+            let mut phase = progress.phase.lock().unwrap();
+            let base = if matches!(*phase, Phase::Preparing) {
+                PREPARE_PERCENT
+            } else {
+                0
+            };
+            *phase = Phase::Saving(base);
+            base
+        };
         // 在目标目录写完再替换，取消和写入失败都不会破坏已有文件。
         let mut dest = tempfile::Builder::new().prefix(".gifcam-").tempfile_in(
             path.parent()
@@ -162,6 +201,7 @@ impl EncodedFile {
         let mut source = File::open(&self.path)?;
         let mut buf = vec![0; 1024 * 1024];
         let mut bytes = 0;
+        let total = self.report.bytes.max(1);
         loop {
             progress.check()?;
             let n = source.read(&mut buf)?;
@@ -170,6 +210,9 @@ impl EncodedFile {
             }
             dest.write_all(&buf[..n])?;
             bytes += n as u64;
+            let fraction = bytes.min(total) as u128 * (100 - base) as u128 / total as u128;
+            // 完整性检查、刷新和目标文件替换均成功后才显示 100%。
+            *progress.phase.lock().unwrap() = Phase::Saving((base + fraction as usize).min(99));
         }
         ensure!(
             bytes == self.report.bytes,
@@ -179,6 +222,7 @@ impl EncodedFile {
         dest.flush()?;
         progress.check()?;
         dest.persist(path)?;
+        *progress.phase.lock().unwrap() = Phase::Saving(100);
         Ok(self.report.clone())
     }
 }
@@ -211,7 +255,7 @@ fn validate(film: &[Shot], progress: &Progress) -> Result<()> {
     );
     let (width, height) = dimensions(film);
     ensure!(
-        width as u64 * height as u64 <= 100_000_000,
+        crate::frames::valid_canvas(width, height),
         "{}",
         crate::tr("导出画布过大", "Output canvas too large")
     );

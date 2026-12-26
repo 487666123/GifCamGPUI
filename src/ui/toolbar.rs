@@ -1,4 +1,7 @@
-use super::main_window::auto_copy_label;
+use super::{
+    controls::{ButtonStyle, SplitLayout},
+    main_window::{MENU_WIDTH, auto_copy_label},
+};
 use crate::{
     Recorder,
     capture::{CaptureMode, CaptureSource},
@@ -23,6 +26,7 @@ pub(crate) struct Toolbar {
     tips: Rc<RefCell<ToolbarTips>>,
     slider: Option<FormatSlider>,
     fps: Entity<InputState>,
+    fps_dirty: bool,
 }
 
 pub(super) const FORMAT_SWITCH_MIN_WIDTH: f32 = 637.;
@@ -30,6 +34,19 @@ const FORMATS: [DefaultFormat; 3] = [DefaultFormat::Gif, DefaultFormat::Mp4, Def
 const ITEM_WIDTH: f32 = 46.;
 const GAP: f32 = 3.;
 const ROW_PADDING: f32 = 10.;
+
+// 两个端点分别取整，避免非整数缩放下提示和拖动区域之间出现一像素缝隙。
+fn physical_bounds(b: &Bounds<Pixels>, w: &Window) -> Area {
+    let physical = |v: Pixels| (f32::from(v) * w.scale_factor()).round() as i32;
+    let x = physical(b.left());
+    let y = physical(b.top());
+    Area {
+        x,
+        y,
+        w: physical(b.right()) - x,
+        h: physical(b.bottom()) - y,
+    }
+}
 
 struct FormatSlider {
     from: f32,
@@ -100,21 +117,12 @@ pub(crate) fn toolbar(
                 });
                 input
             });
-            cx.subscribe_in(&fps, w, |s, input, event: &InputEvent, w, cx| {
-                match event {
-                    InputEvent::Change => {
-                        if let Ok(n @ 1..=MAX_FPS) = input.read(cx).value().parse::<u32>() {
-                            let _ = s.owner.update(cx, |app, cx| {
-                                if app.cfg.capture_fps() != n {
-                                    app.action(Command::CustomFps(n), false, w, cx);
-                                }
-                            });
-                        }
-                    }
-                    InputEvent::PressEnter { .. } => s.focus.focus(w, cx),
-                    _ => {}
+            cx.subscribe_in(&fps, w, |s, _, event: &InputEvent, w, cx| match event {
+                InputEvent::Change => s.fps_dirty = true,
+                InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                    s.finish_fps(true, w, cx);
                 }
-                cx.notify();
+                InputEvent::Focus => cx.notify(),
             })
             .detach();
             if let Some(recorder) = owner.upgrade() {
@@ -135,10 +143,31 @@ pub(crate) fn toolbar(
                 shape: None,
                 slider: None,
                 fps,
+                fps_dirty: false,
                 tips: Rc::new(RefCell::new(ToolbarTips::new(Handle::new(w)))),
             }
         })
     })
+}
+
+impl Toolbar {
+    fn finish_fps(&mut self, commit: bool, w: &mut Window, cx: &mut Context<Self>) {
+        // 回车和点击其他控件之后还会收到失焦事件，只提交一次。
+        if std::mem::take(&mut self.fps_dirty)
+            && commit
+            && let Ok(n @ 1..=MAX_FPS) = self.fps.read(cx).value().parse::<u32>()
+        {
+            let _ = self.owner.update(cx, |s, cx| {
+                if s.cfg.capture_fps() != n {
+                    s.action(Command::CustomFps(n), false, w, cx);
+                }
+            });
+        }
+        if self.fps.read(cx).focus_handle(cx).is_focused(w) {
+            self.focus.focus(w, cx);
+        }
+        cx.notify();
+    }
 }
 
 impl Render for Toolbar {
@@ -146,12 +175,30 @@ impl Render for Toolbar {
         Handle::new(w).shape(&mut self.shape, Layout::Toolbar);
         let width = f32::from(w.viewport_size().width);
         let tips = self.tips.clone();
-        let fps = self.fps.clone();
-        let focus = self.focus.clone();
-        self.owner
+        let Some(owner) = self.owner.upgrade() else {
+            return div();
+        };
+        let enabled = owner.read(cx).operation.idle();
+        let input_focus = self.fps.read(cx).focus_handle(cx);
+        if !enabled {
+            self.fps_dirty = false;
+            if input_focus.is_focused(w) {
+                self.focus.focus(w, cx);
+            }
+        }
+        let focused = input_focus.is_focused(w);
+        // GPUI 在绘制后才分发失焦事件，期间必须保留尚未提交的文本。
+        if !self.fps_dirty {
+            let value = owner.read(cx).cfg.capture_fps().to_string();
+            if self.fps.read(cx).value().as_str() != value {
+                self.fps
+                    .update(cx, |input, cx| input.set_value(value, w, cx));
+            }
+        }
+        let field = self.fps_field(enabled, focused, cx);
+        owner
             .update(cx, |s, cx| {
-                let keys = s.cfg.shortcuts;
-                let focused = fps.read(cx).focus_handle(cx).is_focused(w);
+                let keys = s.effective_shortcuts();
                 Handle::new(w).print_screen(
                     if focused {
                         0
@@ -161,15 +208,6 @@ impl Render for Toolbar {
                     w,
                     cx,
                 );
-                if !s.operation.idle() && focused {
-                    focus.focus(w, cx);
-                }
-                if !focused || !s.operation.idle() {
-                    let value = s.cfg.capture_fps().to_string();
-                    if fps.read(cx).value().as_str() != value {
-                        fps.update(cx, |input, cx| input.set_value(value, w, cx));
-                    }
-                }
                 let recording = s.operation.recording();
                 let stopping = s.operation.stopping();
                 let has_content = !s.film.is_empty();
@@ -198,6 +236,7 @@ impl Render for Toolbar {
                         let [
                             record,
                             save,
+                            select,
                             formats @ ..,
                             copy,
                             preview,
@@ -210,20 +249,9 @@ impl Render for Toolbar {
                         else {
                             return;
                         };
-                        let px = |n: Pixels| (f32::from(n) * w.scale_factor()).round() as i32;
-                        let mut labels = Vec::with_capacity(13);
+                        let mut labels = Vec::with_capacity(14);
                         let mut add = |b: &Bounds<Pixels>, label: String| {
-                            let x = px(b.left());
-                            let y = px(b.top());
-                            labels.push((
-                                Area {
-                                    x,
-                                    y,
-                                    w: px(b.right()) - x,
-                                    h: px(b.bottom()) - y,
-                                },
-                                label,
-                            ));
+                            labels.push((physical_bounds(b, w), label));
                         };
                         let action = if stopping {
                             tr("正在停止录制", "Stopping recording")
@@ -252,21 +280,24 @@ impl Render for Toolbar {
                             (save, save_label, tr("保存选项", "Save options")),
                         ]) {
                             let mut main = *b;
-                            main.size.width -= gpui::px(super::main_window::MENU_WIDTH);
+                            main.size.width -= px(MENU_WIDTH);
                             let arrow = Bounds::new(
                                 point(main.right(), b.top()),
-                                size(gpui::px(super::main_window::MENU_WIDTH), b.size.height),
+                                size(px(MENU_WIDTH), b.size.height),
                             );
                             add(&main, label);
                             add(&arrow, menu.to_owned());
-                            *slot = Area {
-                                x: px(arrow.left()),
-                                y: px(arrow.top()),
-                                w: px(arrow.size.width),
-                                h: px(arrow.bottom()) - px(arrow.top()),
-                            };
+                            *slot = physical_bounds(&arrow, w);
                         }
                         arrows.set(anchors);
+                        add(
+                            select,
+                            format!(
+                                "{}  ({})",
+                                tr("框选区域", "Select region"),
+                                keys.select.name()
+                            ),
+                        );
                         if let Some(formats) = formats.first() {
                             add(
                                 formats,
@@ -294,14 +325,12 @@ impl Render for Toolbar {
                         top_labels.replace(labels);
                     },
                 );
-                let options = s
-                    .capture_options(&fps, focused, width, cx)
-                    .on_children_prepainted(move |bounds, w, _| {
+                let options = s.capture_options(field, width, cx).on_children_prepainted(
+                    move |bounds, w, _| {
                         let [field, _, switch, disk] = bounds.as_slice() else {
                             return;
                         };
                         let mut labels = top.take();
-                        let px = |v: Pixels| (f32::from(v) * w.scale_factor()).round() as i32;
                         for (b, label) in [
                             (field, format!("1 – {MAX_FPS} FPS")),
                             (
@@ -318,32 +347,24 @@ impl Render for Toolbar {
                             ),
                             (disk, tr("硬盘缓存", "Store frames on disk").to_owned()),
                         ] {
-                            labels.push((
-                                Area {
-                                    x: px(b.left()),
-                                    y: px(b.top()),
-                                    w: px(b.size.width),
-                                    h: px(b.size.height),
-                                },
-                                label,
-                            ));
+                            labels.push((physical_bounds(b, w), label));
                         }
                         tips.borrow_mut().update(labels, recording);
-                    });
-                s.toolbar_content(buttons, options, cx)
-                    .on_key_down(cx.listener(move |s, e: &KeyDownEvent, w, cx| {
-                        if fps.read(cx).focus_handle(cx).is_focused(w) {
-                            if e.keystroke.key == "escape" {
-                                focus.focus(w, cx);
-                                cx.stop_propagation();
-                            }
-                        } else {
-                            s.key(e, w, cx);
-                        }
-                    }))
+                    },
+                );
+                s.toolbar_content(buttons, options, width, cx)
             })
-            .unwrap_or_else(|_| div())
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                if s.fps.read(cx).focus_handle(cx).is_focused(w) {
+                    if e.keystroke.key == "escape" {
+                        s.finish_fps(false, w, cx);
+                        cx.stop_propagation();
+                    }
+                } else {
+                    let _ = s.owner.update(cx, |app, cx| app.key(e, w, cx));
+                }
+            }))
     }
 }
 
@@ -370,33 +391,14 @@ pub(super) fn action_button(width: f32, disabled: bool) -> Div {
         .text_color(rgb(if disabled { 0x8993a3 } else { 0xffffff }))
 }
 
-pub(super) fn action_item(id: &'static str, disabled: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .h_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .when(!disabled, |d| {
-            d.hover(|s| s.bg(rgba(0xffffff18)))
-                .active(|s| s.bg(rgba(0x00000026)))
-                .cursor_pointer()
-        })
-}
-
-pub(super) fn action_content(
-    item: Stateful<Div>,
-    icon: Icon,
-    label: &'static str,
-    disabled: bool,
-) -> Stateful<Div> {
-    item.gap(px(5.))
-        .child(icon.draw(16., if disabled { 0x8993a3 } else { 0xffffff }))
-        .child(label)
-}
-
 impl Recorder {
-    fn toolbar_content(&self, buttons: Div, options: Div, cx: &mut Context<Self>) -> Div {
+    fn toolbar_content(
+        &self,
+        buttons: Div,
+        options: Div,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let (area, target) = match self.mode {
             CaptureMode::Unselected => (
                 Area::default(),
@@ -483,7 +485,7 @@ impl Recorder {
                     .flex()
                     .items_center()
                     .px(px(ROW_PADDING))
-                    .gap(px(12.))
+                    .gap(px(if width < 520. { 6. } else { 12. }))
                     .border_t_1()
                     .border_color(rgb(0x354051))
                     .text_size(px(12.))
@@ -501,15 +503,15 @@ impl Recorder {
                     .when(area.w > 0, |row| {
                         row.child(div().flex_none().child(format!("{} × {}", area.w, area.h)))
                     })
-                    .child(div().flex_none().child(format!(
+                    .child(div().flex_initial().min_w_0().truncate().child(format!(
                         "{cursor}{}",
                         self.cfg.audio.label(self.cfg.english)
                     )))
                     .when_some(self.audio_meter(true), |row, meter| row.child(meter))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
+                            .flex_auto()
+                            .min_w(px(72.))
                             .truncate()
                             .text_right()
                             .font_weight(FontWeight::SEMIBOLD)
@@ -521,7 +523,7 @@ impl Recorder {
                             .child(primary),
                     )
                     .child(divider().h(px(14.)))
-                    .child(div().flex_none().child(secondary)),
+                    .child(div().flex_initial().min_w_0().truncate().child(secondary)),
             )
     }
 
@@ -553,36 +555,91 @@ impl Recorder {
             .children(FORMATS.into_iter().map(|format| {
                 let selected = self.cfg.default_format == format;
                 let name = Output::from(format).name();
-                div()
-                    .id(name)
+                ButtonStyle::DarkAction
+                    .item(name, enabled && !selected)
                     .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
                     .w(px(ITEM_WIDTH))
                     .h(px(30.))
                     .rounded(px(7.))
                     .text_color(rgb(if selected { 0xffffff } else { 0xd1dbea }))
                     .when(enabled && !selected, |d| {
-                        d.cursor_pointer()
-                            .hover(|s| s.text_color(rgb(0xffffff)))
-                            .on_click(cx.listener(move |s, _, w, cx| {
-                                s.action(Command::SetDefaultFormat(format), false, w, cx);
-                            }))
+                        d.on_click(cx.listener(move |s, _, w, cx| {
+                            s.action(Command::SetDefaultFormat(format), false, w, cx);
+                        }))
                     })
                     .child(name)
             }))
     }
+}
 
-    fn capture_options(
-        &self,
-        fps: &Entity<InputState>,
-        focused: bool,
-        width: f32,
-        cx: &Context<Self>,
-    ) -> Div {
-        let enabled = self.operation.idle();
-        let field = fps.clone();
+impl Toolbar {
+    fn fps_field(&self, enabled: bool, focused: bool, cx: &Context<Self>) -> Stateful<Div> {
+        let field = self.fps.clone();
+        div()
+            .id("capture-fps")
+            .flex()
+            .items_center()
+            .w(px(150.))
+            .h(px(30.))
+            .line_height(px(20.))
+            .rounded(px(7.))
+            .bg(rgb(0x303846))
+            .border_1()
+            .border_color(rgb(if focused { 0x779bc8 } else { 0x404b5d }))
+            .when(!enabled, |d| d.opacity(0.6))
+            .when(enabled, |d| {
+                d.cursor_text()
+                    // 在按下阶段提交，保证随后点击录制、打开菜单时使用最新帧率。
+                    .on_mouse_down_out(cx.listener(|s, _, w, cx| {
+                        if s.fps_dirty || s.fps.read(cx).focus_handle(cx).is_focused(w) {
+                            s.finish_fps(true, w, cx);
+                        }
+                    }))
+                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                        if !field.read(cx).focus_handle(cx).is_focused(w) {
+                            field.update(cx, |input, cx| {
+                                input.focus(w, cx);
+                                input.select_all(w, cx);
+                            });
+                            w.prevent_default();
+                        }
+                    })
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .pl(px(10.))
+                    .text_color(rgb(0xb2c0d4))
+                    .child(tr("录制帧率", "Frame rate")),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(20.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .relative()
+                    .top(px(-2.))
+                    .font_family("Segoe UI")
+                    .text_size(px(14.))
+                    .when(enabled, |d| d.child(Input::new(&self.fps)))
+                    .when(!enabled, |d| d.child(self.fps.read(cx).value().to_string())),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .pr(px(10.))
+                    .text_right()
+                    .text_color(rgb(0xb2c0d4))
+                    .child("FPS"),
+            )
+    }
+}
+
+impl Recorder {
+    fn capture_options(&self, field: Stateful<Div>, width: f32, cx: &Context<Self>) -> Div {
         div()
             .flex()
             .flex_none()
@@ -594,62 +651,7 @@ impl Recorder {
             .gap(px(4.))
             .text_size(px(12.))
             .text_color(rgb(0xd1dbea))
-            .child(
-                div()
-                    .id("capture-fps")
-                    .flex()
-                    .items_center()
-                    .w(px(150.))
-                    .h(px(30.))
-                    .line_height(px(20.))
-                    .rounded(px(7.))
-                    .bg(rgb(0x303846))
-                    .border_1()
-                    .border_color(rgb(if focused { 0x779bc8 } else { 0x404b5d }))
-                    .when(!enabled, |d| d.opacity(0.6))
-                    .when(enabled, |d| {
-                        d.cursor_text()
-                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                if !field.read(cx).focus_handle(cx).is_focused(w) {
-                                    field.update(cx, |input, cx| {
-                                        input.focus(w, cx);
-                                        input.select_all(w, cx);
-                                    });
-                                    w.prevent_default();
-                                }
-                            })
-                    })
-                    .child(
-                        div()
-                            .flex_none()
-                            .pl(px(10.))
-                            .text_color(rgb(0xb2c0d4))
-                            .child(tr("录制帧率", "Frame rate")),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h(px(20.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .relative()
-                            .top(px(-2.))
-                            .font_family("Segoe UI")
-                            .text_size(px(14.))
-                            .when(enabled, |d| d.child(Input::new(fps)))
-                            .when(!enabled, |d| d.child(self.cfg.capture_fps().to_string())),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .pr(px(10.))
-                            .text_right()
-                            .text_color(rgb(0xb2c0d4))
-                            .child("FPS"),
-                    ),
-            )
+            .child(field)
             .child(div().flex_1().h_full())
             .child(self.toolbar_switch(Command::AutoCopy, width >= 520., cx))
             .child(self.toolbar_switch(Command::Disk, width >= 440., cx))
@@ -668,11 +670,9 @@ impl Recorder {
         };
         let enabled =
             self.operation.idle() || (command == Command::AutoCopy && self.operation.recording());
-        div()
-            .id(id)
+        ButtonStyle::Dark
+            .item(id, enabled)
             .flex_none()
-            .flex()
-            .items_center()
             .h(px(36.))
             .px(px(if show_label { 10. } else { 4. }))
             .gap(px(8.))
@@ -682,10 +682,7 @@ impl Recorder {
             .text_color(rgb(if on { 0xf4f7fc } else { 0xb2c0d4 }))
             .when(!enabled, |d| d.opacity(0.55))
             .when(enabled, |d| {
-                d.cursor_pointer()
-                    .hover(|s| s.bg(rgb(0x303846)))
-                    .active(|s| s.bg(rgb(0x364152)))
-                    .on_click(cx.listener(move |s, _, w, cx| s.action(command, false, w, cx)))
+                d.on_click(cx.listener(move |s, _, w, cx| s.action(command, false, w, cx)))
             })
             .when(show_label, |d| d.child(label))
             .child(
@@ -710,7 +707,23 @@ impl Recorder {
     fn toolbar_buttons(&self, width: f32, slider: f32, cx: &mut Context<Self>) -> Div {
         // 窄屏优先保留操作按钮，仍可从保存菜单切换格式。
         let show_formats = width >= FORMAT_SWITCH_MIN_WIDTH;
-        let width = if show_formats { width - 158. } else { width };
+        let format_width = (ITEM_WIDTH + GAP) * FORMATS.len() as f32 + GAP;
+        let width = if show_formats {
+            width - format_width - 8.
+        } else {
+            width
+        };
+        let gap = if width >= 479. { 4. } else { 1. };
+        // 扣除边框、内边距、间隔、分隔线和两个菜单箭头，剩余空间分给操作按钮。
+        let available = width - 2. * (ROW_PADDING + 1. + MENU_WIDTH) - 9. * gap - 1.;
+        let (layout, side) = if available >= 2. * ACTION_WIDTH + 6. * 30. {
+            let side = ((available - 2. * ACTION_WIDTH) / 6.).floor().min(36.);
+            (SplitLayout::Toolbar, side)
+        } else {
+            // 极窄时录制、保存也只显示图标，八个图标使用相同边长。
+            let side = (available / 8.).floor().clamp(20., 36.);
+            (SplitLayout::Compact(side), side)
+        };
         let control = |id: &'static str,
                        icon: Icon,
                        command: Option<Command>,
@@ -720,17 +733,16 @@ impl Recorder {
                     && (!matches!(command, Some(Command::Preview | Command::Copy))
                         || !self.film.is_empty()));
             let color = if enabled { 0xd8e2f0 } else { 0x687487 };
-            div()
-                .id(id)
+            let style = if command.is_none() {
+                ButtonStyle::DarkClose
+            } else {
+                ButtonStyle::Dark
+            };
+            style
+                .item(id, enabled)
                 .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(px(36.))
-                .when(label.is_none(), |d| {
-                    d.w(px(if width < 443. { 30. } else { 36. }))
-                })
-                .when(label.is_some(), |d| d.px(px(7.)))
+                .when(label.is_none(), |d| d.size(px(side)))
+                .when(label.is_some(), |d| d.h(px(side)).px(px(7.)))
                 .rounded(px(9.))
                 .gap(px(4.))
                 .text_size(px(12.))
@@ -739,19 +751,10 @@ impl Recorder {
                 .when_some(label, |d, text| d.child(text))
                 .when(!enabled, |d| d.text_color(rgb(0x687487)))
                 .when(enabled, |d| {
-                    d.cursor_pointer()
-                        .hover(move |s| {
-                            s.bg(rgb(if command.is_none() {
-                                0xb32646
-                            } else {
-                                0x364152
-                            }))
-                        })
-                        .active(|s| s.bg(rgb(0x455267)))
-                        .on_click(cx.listener(move |s, _, w, cx| match command {
-                            Some(command) => s.action(command, false, w, cx),
-                            None => s.request_close(w, cx),
-                        }))
+                    d.on_click(cx.listener(move |s, _, w, cx| match command {
+                        Some(command) => s.action(command, false, w, cx),
+                        None => s.request_close(w, cx),
+                    }))
                 })
         };
         // 只加宽左侧操作区的间距，窄屏保留原来的紧凑布局。
@@ -764,9 +767,10 @@ impl Recorder {
             .flex()
             .items_center()
             .px(px(ROW_PADDING))
-            .gap(px(if width >= 479. { 4. } else { 1. }))
-            .child(self.split_button(false, true, cx))
-            .child(self.split_button(true, true, cx).ml(extra))
+            .gap(px(gap))
+            .child(self.split_button(false, layout, cx))
+            .child(self.split_button(true, layout, cx).ml(extra))
+            .child(action("select-region", Icon::Select, Command::Select))
             .when(show_formats, |d| {
                 d.child(self.format_switch(slider, cx).ml(extra))
             })

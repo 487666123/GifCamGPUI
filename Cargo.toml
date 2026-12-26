@@ -1,6 +1,6 @@
 [package]
 name = "gifcam-gpui"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 
 [build-dependencies]
@@ -40,7 +40,7 @@ windows = { version = "0.62", features = [
     "Win32_Media_Audio", "Win32_Media_MediaFoundation", "Win32_System_Performance",
     "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell_PropertiesSystem",
     "System", "UI_Composition_Core", "UI_Composition_Desktop", "Win32_System_WinRT_Composition",
-    "Win32_Graphics_Imaging", "Win32_System_Com",
+    "Win32_Graphics_Gdi", "Win32_Graphics_Imaging", "Win32_System_Com",
     "Graphics_Capture", "Graphics_DirectX_Direct3D11",
     "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Dwm", "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture",

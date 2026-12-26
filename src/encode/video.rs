@@ -149,7 +149,7 @@ pub(super) fn mp4(file: &File, film: &Film, cfg: &Settings, progress: &Progress)
     let fps = cfg.capped_fps(options.fps);
     let (w, h) = options.size(dimensions(film));
     ensure!(
-        w.max(h) <= 3840 && w.min(h) <= 2160,
+        crate::settings::Mp4Settings::valid_size((w, h)),
         "{}",
         tr(
             "MP4 长边不能超过 3840 像素，短边不能超过 2160 像素。请在「MP4 导出」中降低缩放比例。",

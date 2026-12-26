@@ -1,0 +1,25 @@
+name: Windows 构建检查
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: 准备 Rust 工具链
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - name: 检查格式
+        run: cargo +stable fmt --all -- --check
+      - name: 静态检查
+        run: cargo +stable clippy --locked --bin gifcam-gpui --no-deps -- -D warnings
+      - name: 构建 Windows x64 精简版
+        shell: pwsh
+        run: |
+          $env:RUSTFLAGS = "--remap-path-prefix=$HOME=/build -C target-feature=+crt-static"
+          cargo +stable build --locked --profile compact --target x86_64-pc-windows-msvc

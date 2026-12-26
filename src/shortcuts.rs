@@ -199,47 +199,64 @@ impl Shortcuts {
         !self.has_conflicts() && self.bindings().into_iter().all(Binding::valid)
     }
 
-    pub fn decode(value: serde_json::Value) -> Option<Self> {
-        let legacy = value.get("border").is_none();
-        let needs_resume = value.get("resume").is_none();
-        let needs_visibility = value.get("visibility").is_none();
-        let mut keys: Self = serde_json::from_value(value).ok()?;
-        // 旧配置优先保留已有快捷键和硬盘新建组合。
-        let new = keys.new_recording.key;
-        let disk = HotKey::new(Some(new.mods | Modifiers::SHIFT), new.key);
-        let spare = |keys: Self, binding: Binding| {
-            [
-                Code::KeyT,
-                Code::KeyG,
-                Code::KeyY,
-                Code::KeyJ,
-                Code::KeyL,
-                Code::KeyM,
-                Code::KeyI,
-                Code::KeyK,
-                Code::KeyH,
-                Code::KeyA,
-            ]
-            .into_iter()
-            .map(|code| HotKey::new(Some(binding.key.mods), code))
-            .find(|&key| key != disk && keys.bindings().iter().all(|b| b.key != key))
-        };
-        if needs_resume && (keys.conflict(keys.resume) || keys.resume.key == disk) {
-            keys.resume.key = spare(keys, keys.resume)?;
-        }
-        if needs_visibility && keys.conflict(keys.visibility) {
-            keys.visibility.key = spare(keys, keys.visibility)?;
-        }
-        // 旧版允许把 Ctrl+B 分配给录制或框选，升级时优先保留用户已有的绑定。
-        if legacy && keys.conflict(keys.border) {
-            for extra in [Modifiers::SHIFT, Modifiers::ALT] {
-                keys.border.key = HotKey::new(Some(Modifiers::CONTROL | extra), Code::KeyB);
-                if !keys.conflict(keys.border) {
-                    break;
+    pub fn decode(mut value: serde_json::Value) -> Self {
+        // 先保留全部合法键位（包括互换过的组合），再为缺失、损坏、重复的项补位。
+        let mut keys = Self::default();
+        let mut used = Vec::new();
+        let mut missing = Vec::new();
+        let mut new_key = keys.new_recording.key;
+        for (name, slot) in [
+            ("record", &mut keys.record),
+            ("resume", &mut keys.resume),
+            ("visibility", &mut keys.visibility),
+            ("select", &mut keys.select),
+            ("border", &mut keys.border),
+            ("new_recording", &mut keys.new_recording),
+            ("save", &mut keys.save),
+            ("preview", &mut keys.preview),
+        ] {
+            let raw = value.get_mut(name).map(serde_json::Value::take);
+            let candidate = raw.and_then(|v| serde_json::from_value::<Binding>(v).ok());
+            if let Some(binding) = candidate.filter(|b| b.valid() && !used.contains(&b.key)) {
+                if name == "new_recording" {
+                    new_key = binding.key;
                 }
+                *slot = binding;
+                used.push(binding.key);
+            } else {
+                missing.push(slot);
             }
         }
-        keys.valid().then_some(keys)
+        // 保留 Shift + 新建。备用键仅在应用内生效，避免抢占其他程序的快捷键。
+        used.push(HotKey::new(
+            Some(new_key.mods | Modifiers::SHIFT),
+            new_key.key,
+        ));
+        for slot in missing {
+            if used.contains(&slot.key) {
+                let mods = Some(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT);
+                for code in [
+                    Code::KeyB,
+                    Code::KeyT,
+                    Code::KeyG,
+                    Code::KeyY,
+                    Code::KeyJ,
+                    Code::KeyL,
+                    Code::KeyM,
+                    Code::KeyI,
+                    Code::KeyK,
+                    Code::KeyH,
+                ] {
+                    let key = HotKey::new(mods, code);
+                    if !used.contains(&key) {
+                        *slot = Binding { key, global: false };
+                        break;
+                    }
+                }
+            }
+            used.push(slot.key);
+        }
+        keys
     }
 
     fn global_keys(self) -> impl Iterator<Item = Binding> {
@@ -294,7 +311,7 @@ impl GlobalKeys {
     }
 
     // 先注册新增按键；失败时撤销本轮注册，保留之前可用的组合。
-    pub fn apply(&mut self, shortcuts: Shortcuts) -> Result<(), Binding> {
+    fn apply(&mut self, shortcuts: Shortcuts) -> Result<(), Binding> {
         let wanted: Vec<_> = shortcuts.global_keys().map(|b| b.key).collect();
         if self.active == wanted {
             return Ok(());
@@ -329,19 +346,51 @@ impl GlobalKeys {
         !self.active.is_empty()
     }
 
-    // 启动或取消设置时，只将被其他程序占用的按键退回主窗口使用。
-    pub fn restore(&mut self, shortcuts: &mut Shortcuts, status: &mut String) {
-        while let Err(binding) = self.apply(*shortcuts) {
-            for item in shortcuts.bindings_mut() {
+    // 只拒绝新设且注册失败的组合，原有键位临时被占用时仍允许保存其他设置。
+    pub fn apply_changes(
+        &mut self,
+        previous: Shortcuts,
+        mut shortcuts: Shortcuts,
+        status: &mut String,
+    ) -> Result<(), Binding> {
+        let mut unavailable = Vec::new();
+        while let Err(binding) = self.apply(shortcuts) {
+            for (item, old) in shortcuts
+                .bindings_mut()
+                .into_iter()
+                .zip(previous.bindings())
+            {
                 if *item == binding {
+                    if old != binding {
+                        return Err(binding);
+                    }
                     item.global = false;
                 }
             }
+            unavailable.push(binding.name());
+        }
+        if !unavailable.is_empty() {
             *status = format!(
                 "{}: {}",
-                binding.name(),
-                crate::tr("全局快捷键不可用", "Global shortcut unavailable")
+                crate::tr(
+                    "全局快捷键暂时不可用",
+                    "Global shortcuts temporarily unavailable"
+                ),
+                unavailable.join(", ")
             );
         }
+        Ok(())
+    }
+
+    pub fn restore(&mut self, shortcuts: Shortcuts, status: &mut String) {
+        let _ = self.apply_changes(shortcuts, shortcuts, status);
+    }
+
+    // 注册状态只影响本次按键派发，不写回用户选择。
+    pub fn effective(&self, mut shortcuts: Shortcuts) -> Shortcuts {
+        for item in shortcuts.bindings_mut() {
+            item.global &= self.active.contains(&item.key);
+        }
+        shortcuts
     }
 }

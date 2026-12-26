@@ -1,3 +1,5 @@
+mod mux;
+
 use super::{Progress, Stat, video::timeline};
 use crate::{
     frames::{FrameReader, Shot, dimensions},
@@ -7,31 +9,205 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use image::imageops::{FilterType, resize};
 use libwebp_sys as webp;
-use std::{
-    fs::File,
-    io::{Cursor, Read, Seek, SeekFrom, Write},
-    ptr,
-};
+use std::{fs::File, ops::Range, ptr};
 
-// 编码器和输出缓冲区由 libwebp 分配，取消或写入出错时也要释放。
-struct Animation {
-    encoder: *mut webp::WebPAnimEncoder,
-    picture: webp::WebPPicture,
-    data: webp::WebPData,
+type Pixel = [u8; 4];
+
+#[derive(Clone, Copy)]
+struct Rect {
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
 }
 
-impl Drop for Animation {
-    fn drop(&mut self) {
-        unsafe {
-            webp::WebPAnimEncoderDelete(self.encoder);
-            webp::WebPPictureFree(&mut self.picture);
-            webp::WebPDataClear(&mut self.data);
+impl Rect {
+    fn full(w: usize, h: usize) -> Self {
+        Self { x: 0, y: 0, w, h }
+    }
+
+    fn rows(self, stride: usize) -> impl Iterator<Item = Range<usize>> {
+        (self.y..self.y + self.h).map(move |y| {
+            let start = y * stride + self.x;
+            start..start + self.w
+        })
+    }
+}
+
+// 沿用 libwebp 动图编码器按质量计算的色差阈值。透明度始终精确比较。
+fn different(a: &Pixel, b: &Pixel, tolerance: u16) -> bool {
+    if a[3] != b[3] {
+        return true;
+    }
+    if a == b || a[3] == 0 {
+        return false;
+    }
+    tolerance == 0
+        || (0..3).any(|i| u16::from(a[i].abs_diff(b[i])) * u16::from(a[3]) > tolerance * 255)
+}
+
+fn changed_rect(old: &[Pixel], new: &[Pixel], stride: usize, tolerance: u16) -> Option<Rect> {
+    let differs = |(a, b): (&Pixel, &Pixel)| different(a, b, tolerance);
+    let rows = old.chunks_exact(stride).zip(new.chunks_exact(stride));
+    let changed = |(a, b): (&[Pixel], &[Pixel])| a != b && a.iter().zip(b).any(differs);
+    let top = rows.clone().position(changed)?;
+    let bottom = rows.len() - rows.clone().rev().position(changed)?;
+    let (mut left, mut right) = (stride, 0);
+    for (a, b) in rows.skip(top).take(bottom - top) {
+        if a == b {
+            continue;
         }
+        let pairs = a.iter().zip(b);
+        if let Some(x) = pairs.clone().take(left).position(differs) {
+            left = x;
+        }
+        if let Some(x) = pairs.rev().take(stride - right).position(differs) {
+            right = stride - x;
+        }
+        if left == 0 && right == stride {
+            break;
+        }
+    }
+    // ANMF 偏移以两个像素为单位，奇数起点向外扩展。
+    let x = left & !1;
+    let y = top & !1;
+    Some(Rect {
+        x,
+        y,
+        w: right - x,
+        h: bottom - y,
+    })
+}
+
+// 录屏常有相距很远的几个小变化。保留矩形内部未变的背景，避免反复压缩整片纹理。
+fn prepare_pixels(
+    pixels: &mut Vec<u32>,
+    rect: Rect,
+    stride: usize,
+    old: &[Pixel],
+    new: &[Pixel],
+    tolerance: u16,
+) -> bool {
+    pixels.clear();
+    pixels.reserve(rect.w * rect.h);
+    for row in rect.rows(stride) {
+        pixels.extend(new[row].iter().copied().map(u32::from_le_bytes));
+    }
+    if old.is_empty() {
+        return false;
+    }
+    // 变为透明或半透明的像素必须覆盖旧值；未变化的半透明像素则挖空，避免重复叠加。
+    if pixels.iter().any(|&p| p >> 24 != 255) {
+        if rect.rows(stride).any(|row| {
+            new[row.clone()]
+                .iter()
+                .zip(&old[row])
+                .any(|(a, b)| a[3] != 255 && a != b)
+        }) {
+            return false;
+        }
+        for p in pixels.iter_mut() {
+            if *p >> 24 != 255 {
+                *p = 0;
+            }
+        }
+    }
+    if tolerance == 0 {
+        for (row, out) in rect.rows(stride).zip(pixels.chunks_exact_mut(rect.w)) {
+            for (p, &before) in out.iter_mut().zip(&old[row]) {
+                if *p == u32::from_le_bytes(before) {
+                    *p = 0;
+                }
+            }
+        }
+    } else {
+        // 有损模式按完整的 8×8 块挖空，避免在细线和文字边缘生成碎片化的透明蒙版。
+        for y in (0..rect.h / 8).map(|i| i * 8) {
+            for x in (0..rect.w / 8).map(|i| i * 8) {
+                let start = (rect.y + y) * stride + rect.x + x;
+                if (0..8).all(|i| {
+                    let pos = start + i * stride;
+                    let (a, b) = (&old[pos..pos + 8], &new[pos..pos + 8]);
+                    a == b || !a.iter().zip(b).any(|(a, b)| different(a, b, tolerance))
+                }) {
+                    for i in y..y + 8 {
+                        let pos = i * rect.w + x;
+                        pixels[pos..pos + 8].fill(0);
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+// 仅保留尚未确定延时和清除方式的这一帧，缓冲区由 libwebp 管理。
+struct Frame {
+    rect: Rect,
+    blend: bool,
+    alpha: bool,
+    ms: u64,
+    data: webp::WebPMemoryWriter,
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        unsafe { webp::WebPMemoryWriterClear(&mut self.data) }
+    }
+}
+
+impl Frame {
+    fn encode(
+        rect: Rect,
+        pixels: &mut [u32],
+        blend: bool,
+        ms: u64,
+        mut config: webp::WebPConfig,
+    ) -> Result<Self> {
+        let failed = tr("WebP 编码失败", "WebP encoding failed");
+        ensure!(pixels.len() == rect.w * rect.h, "{failed}");
+        let mut picture = webp::WebPPicture::new().ok().context(failed)?;
+        picture.width = rect.w as i32;
+        picture.height = rect.h as i32;
+        picture.use_argb = 1;
+        picture.argb = pixels.as_mut_ptr();
+        picture.argb_stride = picture.width;
+        if blend && config.lossless == 0 {
+            // 与 libwebp 的混合帧一致，关掉块边界滤波。
+            config.autofilter = 0;
+            config.filter_strength = 0;
+        }
+        let mut frame = Self {
+            rect,
+            blend,
+            alpha: unsafe { webp::WebPPictureHasTransparency(&picture) != 0 },
+            ms,
+            data: webp::WebPMemoryWriter {
+                mem: ptr::null_mut(),
+                size: 0,
+                max_size: 0,
+                pad: [0],
+            },
+        };
+        picture.writer = Some(webp::WebPMemoryWrite);
+        picture.custom_ptr = ptr::from_mut(&mut frame.data).cast();
+        // ARGB 借用对齐的工作区；同步编码结束后只释放库内部分配的 YUV 等临时内存。
+        let ok = unsafe {
+            let ok = webp::WebPEncode(&config, &mut picture);
+            webp::WebPPictureFree(&mut picture);
+            ok != 0
+        };
+        ensure!(ok && !frame.data.mem.is_null(), "{failed}");
+        Ok(frame)
+    }
+
+    fn bytes(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.data.mem, self.data.size) }
     }
 }
 
 pub(super) fn write(
-    mut file: &File,
+    file: &File,
     film: &[Shot],
     cfg: &Settings,
     progress: &Progress,
@@ -39,141 +215,99 @@ pub(super) fn write(
     let source = dimensions(film);
     let (w, h) = scale_size(source, cfg.webp.scale);
     ensure!(
-        w <= 16383 && h <= 16383,
+        w.max(h) <= crate::settings::WebpSettings::MAX_SIDE,
         "{}",
         tr(
             "WebP 宽高不能超过 16383 像素，请降低导出缩放。",
             "WebP dimensions cannot exceed 16383 pixels. Reduce the export scale."
         )
     );
-    let init = tr("无法初始化 WebP 编码器", "Cannot initialize WebP encoder");
-    let failed = tr("WebP 编码失败", "WebP encoding failed");
-    let mut config = webp::WebPConfig::new().ok().context(init)?;
+    let mut config = webp::WebPConfig::new().ok().context(tr(
+        "无法初始化 WebP 编码器",
+        "Cannot initialize WebP encoder",
+    ))?;
     config.lossless = cfg.webp.lossless.into();
     config.quality = cfg.webp.quality as f32;
     config.method = cfg.webp.compression as i32;
-    // 让 libwebp 在单帧内部并行处理，帧间差分和时间戳仍按顺序提交。
     config.thread_level = 1;
-    let mut picture = webp::WebPPicture::new().ok().context(init)?;
-    picture.width = w as i32;
-    picture.height = h as i32;
-    picture.use_argb = 1;
-    // 默认动图选项为无限循环。每个画面只提交一次，用时间戳表示持续时长。
-    let encoder = unsafe {
-        webp::WebPAnimEncoderNewInternal(
-            picture.width,
-            picture.height,
-            ptr::null(),
-            webp::WebPGetMuxABIVersion(),
-        )
+    let tolerance = if cfg.webp.lossless {
+        0
+    } else {
+        (31. - 30. * (config.quality / 100.).sqrt()).round() as u16
     };
-    ensure!(!encoder.is_null(), "{init}");
-    let mut anim = Animation {
-        encoder,
-        picture,
-        data: webp::WebPData::default(),
-    };
-    // Windows 小端内存中的 ARGB 与录制的 BGRA 一致。整个动图复用同一块输入缓冲区。
-    ensure!(
-        unsafe { webp::WebPPictureAlloc(&mut anim.picture) } != 0,
-        "{init}"
-    );
-    ensure!(
-        !anim.picture.argb.is_null() && anim.picture.argb_stride == w as i32,
-        "{init}"
-    );
-    let frame_bytes = w as usize * h as usize * 4;
     let fps = cfg.capped_fps(cfg.webp.fps);
-    let timestamp = |i: u64| i32::try_from((i * 1000 + u64::from(fps) / 2) / u64::from(fps));
+    let timestamp = |i: u64| (i * 1000 + u64::from(fps) / 2) / u64::from(fps);
+    let canvas = Rect::full(w as usize, h as usize);
+    let mut writer = mux::Writer::new(file);
     let mut reader = FrameReader::default();
-    let count = timeline(film, fps, progress, |shot, frames| {
+    let mut previous = Vec::new();
+    let mut pixels = Vec::new();
+    let mut pending: Option<Frame> = None;
+    timeline(film, fps, progress, |shot, frames| {
         let img = reader.canvas(shot, source)?;
         let scaled;
-        let pixels = if source == (w, h) {
-            img.as_raw()
+        let img = if source == (w, h) {
+            &*img
         } else {
             scaled = resize(&*img, w, h, FilterType::Triangle);
-            scaled.as_raw()
+            &scaled
         };
-        // WebPPictureImportBGRA 会在每帧释放并重新分配整张位图。
-        ensure!(pixels.len() >= frame_bytes, "{failed}");
-        unsafe {
-            ptr::copy_nonoverlapping(pixels.as_ptr(), anim.picture.argb.cast::<u8>(), frame_bytes);
+        let current = img.as_chunks::<4>().0;
+        let ms = timestamp(frames.end) - timestamp(frames.start);
+        let (rect, blend) = if let Some(mut last) = pending.take() {
+            let Some(mut rect) = changed_rect(&previous, current, canvas.w, tolerance) else {
+                last.ms += ms;
+                pending = Some(last);
+                return Ok(());
+            };
+            let mut blend =
+                prepare_pixels(&mut pixels, rect, canvas.w, &previous, current, tolerance);
+            let mut dispose = false;
+            // 透明动画中，先清除上帧区域可能只需写入移动后的前景。长延时的
+            // 续帧只有一个透明像素，无法替原帧清除整个区域。
+            if shot.alpha && last.ms <= mux::MAX_MS {
+                for row in last.rect.rows(canvas.w) {
+                    previous[row].fill([0; 4]);
+                }
+                let cleared = changed_rect(&previous, current, canvas.w, tolerance)
+                    .unwrap_or(Rect::full(1, 1));
+                if cleared.w * cleared.h < rect.w * rect.h {
+                    dispose = true;
+                    rect = cleared;
+                    blend =
+                        prepare_pixels(&mut pixels, rect, canvas.w, &previous, current, tolerance);
+                }
+            }
+            writer.push(&last, dispose, config, progress)?;
+            (rect, blend)
+        } else {
+            prepare_pixels(&mut pixels, canvas, canvas.w, &[], current, tolerance);
+            (canvas, false)
+        };
+        if previous.is_empty() || shot.alpha {
+            // 透明动画比较清除方案时改写了旧画布，重新建立完整参考图。
+            previous.clear();
+            previous.extend_from_slice(current);
+        } else {
+            // 录屏只更新写出的区域。有损模式跳过的近似块保留原参考色，
+            // 避免逐帧微小的渐变一直被忽略。
+            for (row, out) in rect.rows(canvas.w).zip(pixels.chunks_exact(rect.w)) {
+                if blend && tolerance != 0 && out.contains(&0) {
+                    for (p, &argb) in previous[row].iter_mut().zip(out) {
+                        if argb != 0 {
+                            *p = argb.to_le_bytes();
+                        }
+                    }
+                } else {
+                    previous[row.clone()].copy_from_slice(&current[row]);
+                }
+            }
         }
-        // WebP 单帧时长只有 24 位，超长静止画面分段提交。
-        for i in frames.step_by(fps as usize * 14_400) {
-            progress.check()?;
-            let ms = timestamp(i)?;
-            ensure!(
-                unsafe { webp::WebPAnimEncoderAdd(anim.encoder, &mut anim.picture, ms, &config) }
-                    != 0,
-                "{failed}"
-            );
-        }
+        progress.check()?;
+        pending = Some(Frame::encode(rect, &mut pixels, blend, ms, config)?);
         Ok(())
     })?;
     progress.check()?;
-    let end = timestamp(count)?;
-    // 空帧给出最后一帧的结束时间，输出数据在 anim 释放前始终有效。
-    let bytes = unsafe {
-        ensure!(
-            webp::WebPAnimEncoderAdd(anim.encoder, ptr::null_mut(), end, ptr::null()) != 0,
-            "{failed}"
-        );
-        ensure!(
-            webp::WebPAnimEncoderAssemble(anim.encoder, &mut anim.data) != 0
-                && !anim.data.bytes.is_null(),
-            "{failed}"
-        );
-        std::slice::from_raw_parts(anim.data.bytes, anim.data.size)
-    };
-    progress.check()?;
-    file.write_all(bytes)?;
-    stats(bytes, progress)
-}
-
-// libwebp 可能合并相同帧。直接读取成品中的块头和时长，跳过压缩图像数据。
-fn stats(data: &[u8], progress: &Progress) -> Result<Vec<Stat>> {
-    let mut file = Cursor::new(data);
-    let mut header = [0; 12];
-    file.read_exact(&mut header)?;
-    let invalid = crate::tr("WebP 文件不完整", "Incomplete WebP file");
-    ensure!(
-        &header[..4] == b"RIFF" && &header[8..] == b"WEBP",
-        "{invalid}"
-    );
-    let end = 8 + u64::from(u32::from_le_bytes(header[4..8].try_into()?));
-    ensure!(end <= data.len() as u64, "{invalid}");
-    let mut frames = Vec::new();
-    let mut pos = 12;
-    while pos < end {
-        progress.check()?;
-        let mut chunk = [0; 8];
-        file.read_exact(&mut chunk)?;
-        let len = u64::from(u32::from_le_bytes(chunk[4..].try_into()?));
-        let bytes = 8 + len + len % 2;
-        pos += bytes;
-        ensure!(pos <= end, "{invalid}");
-        match &chunk[..4] {
-            b"ANMF" => {
-                ensure!(len >= 16, "{invalid}");
-                let mut frame = [0; 16];
-                file.read_exact(&mut frame)?;
-                let ms = u32::from_le_bytes([frame[12], frame[13], frame[14], 0]);
-                frames.push(Stat {
-                    bytes,
-                    ms: ms.into(),
-                    ..Default::default()
-                });
-            }
-            // 静止画面可被编码成无动画头的单帧 WebP。
-            b"VP8 " | b"VP8L" => frames.push(Stat {
-                bytes,
-                ..Default::default()
-            }),
-            _ => {}
-        }
-        file.seek(SeekFrom::Start(pos))?;
-    }
-    Ok(frames)
+    let last = pending.context(tr("编码结果为空", "Empty output"))?;
+    writer.finish(&last, canvas, config, progress)
 }

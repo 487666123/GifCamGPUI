@@ -1,3 +1,4 @@
+mod controls;
 mod main_window;
 mod preview;
 mod profile;
