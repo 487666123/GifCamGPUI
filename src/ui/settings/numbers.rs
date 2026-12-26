@@ -201,19 +201,16 @@ impl Customize {
     }
 
     pub(super) fn adjust(&mut self, i: Field, up: bool, w: &mut Window, cx: &mut Context<Self>) {
-        if i == Field::Memory {
-            self.auto_limit = false;
-        }
         let (_, lo, hi) = self.field_details(i);
-        let n = self.value(i, cx).unwrap_or(0);
-        self.put(
-            i,
-            (if up { n + 1 } else { n.saturating_sub(1) }).clamp(lo, hi),
-            w,
-            cx,
-        );
+        let current = self.value(i, cx);
+        let n = current.unwrap_or(0);
+        let next = (if up { n + 1 } else { n.saturating_sub(1) }).clamp(lo, hi);
+        if current == Some(next) {
+            return;
+        }
+        // 微调属于用户编辑，保留撤销历史，并由 Change 事件切换内存上限模式。
+        self.inputs[&i].update(cx, |input, cx| input.replace_all(next.to_string(), w, cx));
         self.focus_number(i, w, cx);
-        cx.notify();
     }
 
     pub(super) fn number(&self, i: Field, unit: &'static str, cx: &mut Context<Self>) -> Div {

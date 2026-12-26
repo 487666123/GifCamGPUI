@@ -17,7 +17,7 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use gpui_base::input::{Input, InputEditorStyle, InputEvent, InputState};
-use std::{cell::RefCell, rc::Rc, sync::atomic::Ordering::Relaxed, time::Instant};
+use std::{cell::RefCell, rc::Rc, time::Instant};
 
 pub(crate) struct Toolbar {
     owner: WeakEntity<Recorder>,
@@ -441,11 +441,7 @@ impl Recorder {
                     secs % 60,
                     elapsed.subsec_millis() / 100
                 ),
-                format!(
-                    "{} {} · {format}",
-                    rec.count.load(Relaxed),
-                    tr("帧", "frames")
-                ),
+                format!("{} {} · {format}", rec.count(), tr("帧", "frames")),
             )
         } else {
             let stats = self.stats();
@@ -640,6 +636,10 @@ impl Toolbar {
 
 impl Recorder {
     fn capture_options(&self, field: Stateful<Div>, width: f32, cx: &Context<Self>) -> Div {
+        let bytes = match &self.operation {
+            Operation::Recording(rec) => rec.cache_bytes(),
+            _ => self.film.cache_bytes,
+        };
         div()
             .flex()
             .flex_none()
@@ -652,7 +652,22 @@ impl Recorder {
             .text_size(px(12.))
             .text_color(rgb(0xd1dbea))
             .child(field)
-            .child(div().flex_1().h_full())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(rgb(0xb2c0d4))
+                    .when(bytes > 0, |d| {
+                        let size = super::format_size(bytes);
+                        d.pl(px(if width >= 440. { 12. } else { 4. }))
+                            .child(if width >= 380. {
+                                format!("{}  {size}", tr("原片", "Source"))
+                            } else {
+                                size
+                            })
+                    }),
+            )
             .child(self.toolbar_switch(Command::AutoCopy, width >= 520., cx))
             .child(self.toolbar_switch(Command::Disk, width >= 440., cx))
     }

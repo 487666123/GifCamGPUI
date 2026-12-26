@@ -1,4 +1,4 @@
-use super::{ACCENT, Customize, Field, INK, LINE, MUTED, Page, ShortcutError, numbers::PRESETS};
+use super::{ACCENT, Customize, Field, LINE, MUTED, Page, ShortcutError, numbers::PRESETS};
 use crate::{
     icons::Icon,
     native::Handle,
@@ -201,8 +201,8 @@ impl Customize {
             .child(
                 button("defaults", ButtonStyle::Light, true)
                     .gap(px(4.))
+                    .rounded(px(7.))
                     .text_color(rgb(MUTED))
-                    .hover(|s| s.text_color(rgb(INK)))
                     .child(Icon::Reset.draw(14., MUTED))
                     .child(self.label("恢复默认", "Reset"))
                     .on_click(cx.listener(|s, _, w, cx| s.reset_page(w, cx))),

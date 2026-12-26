@@ -27,6 +27,15 @@ pub(super) struct Packet {
 }
 
 impl Shot {
+    pub(super) fn cache_bytes(&self) -> u64 {
+        // 只计当前帧的压缩数据和差分索引，前驱帧已单独计入。
+        let len = match &self.packet.data {
+            Storage::Memory(bytes) => bytes.len(),
+            Storage::Disk { len, .. } => *len,
+        };
+        (len + size_of_val(&*self.packet.tiles)) as u64
+    }
+
     pub fn memory(&self) -> usize {
         match &self.packet.data {
             Storage::Disk { .. } => 0,

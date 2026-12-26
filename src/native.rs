@@ -192,7 +192,7 @@ impl TargetWindow {
     }
 
     pub fn available(self) -> bool {
-        self.visible() && !self.minimized()
+        self.visible() && !self.minimized() && !self.cloaked()
     }
 
     pub fn restore_for_selection(self) -> bool {

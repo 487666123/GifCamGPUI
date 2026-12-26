@@ -19,6 +19,7 @@ pub struct Shot {
 pub struct Film {
     pub shots: Vec<Shot>,
     pub audio: Vec<crate::audio::Clip>,
+    pub cache_bytes: u64,
     // 单独导入 GIF 时为否，实际录入画面后才显示侧栏的继续按钮。
     pub has_recording: bool,
 }
@@ -31,6 +32,13 @@ impl std::ops::Deref for Film {
 }
 
 impl Film {
+    pub fn push(&mut self, shot: Shot) -> u64 {
+        let bytes = shot.cache_bytes();
+        self.cache_bytes += bytes;
+        self.shots.push(shot);
+        bytes
+    }
+
     pub fn duration_ms(&self) -> u64 {
         self.iter().map(|s| s.ms).sum()
     }
@@ -109,7 +117,7 @@ pub fn open(path: &Path, cfg: &Settings) -> Result<Film> {
         crate::tr("单帧超过内存限制", "One frame exceeds the memory limit")
     );
     let mut writer = FrameWriter::new(cfg.disk, None)?;
-    let mut film: Vec<Shot> = Vec::new();
+    let mut film = Film::default();
     let mut bytes = 0;
     for frame in decoder.into_frames() {
         let frame = frame?;
@@ -119,7 +127,7 @@ pub fn open(path: &Path, cfg: &Settings) -> Result<Film> {
         let alpha = img.as_chunks::<4>().0.iter().any(|p| p[3] < 128);
         let ms = (n as u64 / d as u64).max(10);
         let Some(shot) = writer.store(img.dimensions(), &img, ms, alpha)? else {
-            if let Some(last) = film.last_mut() {
+            if let Some(last) = film.shots.last_mut() {
                 last.ms += ms;
             }
             continue;
@@ -140,8 +148,5 @@ pub fn open(path: &Path, cfg: &Settings) -> Result<Film> {
         "{}",
         crate::tr("GIF 没有可用帧", "GIF contains no frames")
     );
-    Ok(Film {
-        shots: film,
-        ..Default::default()
-    })
+    Ok(film)
 }

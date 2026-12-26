@@ -24,6 +24,13 @@ impl Recorder {
         }
         if layout == Layout::Frame {
             self.main_hwnd.shape(&mut self.shape, layout);
+            // 最小化后客户区坐标失效，保留最后一次移动、缩放后的实际选区。
+            if !self.main_hwnd.minimized() {
+                let area = self.main_hwnd.area();
+                if area.w > 0 && area.h > 0 {
+                    self.region = area;
+                }
+            }
         }
         let recording = self.operation.recording();
         if layout != Layout::Toolbar
@@ -189,9 +196,6 @@ impl Recorder {
         if let CaptureMode::Window(target) = mode
             && !target.restore_for_selection()
         {
-            if !self.hwnd.visible() {
-                self.hwnd.show(true);
-            }
             self.hwnd.error(tr(
                 "无法还原目标窗口，请重新选择。",
                 "Cannot restore the target window. Choose another window.",
@@ -248,6 +252,10 @@ impl Recorder {
                 match result {
                     Some(Ok(Some(native::Selection::Window(target)))) => {
                         s.set_mode(CaptureMode::Window(target), cx);
+                        if was_visible && !s.positioning {
+                            // 缩略图确认后目标已消失，只还原进入框选前可见的界面。
+                            hwnd.show(true);
+                        }
                     }
                     Some(Ok(Some(native::Selection::Region(area, now)))) if resume => {
                         // 无选框时通过「继续」补选区域，已有录制仍可追加。

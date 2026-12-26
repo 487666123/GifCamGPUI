@@ -312,7 +312,7 @@ impl SelectionBorder {
         editable: bool,
     ) -> bool {
         let had_border = slot.is_some();
-        let bounds = if target.available() && !target.cloaked() {
+        let bounds = if target.available() {
             target.bounds()
         } else {
             Area::default()

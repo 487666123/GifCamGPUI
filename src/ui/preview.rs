@@ -482,7 +482,16 @@ fn decode(
         let mut end = 0;
         for frame in frames {
             // 动图帧可能依赖前帧。向前跳转继续合成，向后跳转从头解码，始终只保留最近请求。
-            if let Some(request) = requests.try_iter().last() {
+            // 跳过目标之前的帧时不会发送图像，需主动检查预览是否已关闭或刷新。
+            let mut latest = None;
+            loop {
+                match requests.try_recv() {
+                    Ok(request) => latest = Some(request),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+                }
+            }
+            if let Some(request) = latest {
                 (generation, target) = request;
                 if target < end {
                     continue 'replay;
@@ -522,6 +531,12 @@ impl Render for Preview {
         let owner = self.owner;
         let dpi = w.scale_factor();
         let (width, height) = self.dimensions;
+        let release = |s: &mut Self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>| {
+            if s.timeline.dragging {
+                s.scrub(e.position.x, cx);
+                s.finish_drag(cx);
+            }
+        };
         window_frame(0x1b1c20, 0x50637c)
             .track_focus(&self.focus)
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
@@ -533,19 +548,8 @@ impl Render for Preview {
                     }
                 }
             }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|s, e: &MouseUpEvent, _, cx| {
-                    if s.timeline.dragging {
-                        s.scrub(e.position.x, cx);
-                        s.finish_drag(cx);
-                    }
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|s, _, _, cx| s.finish_drag(cx)),
-            )
+            .on_mouse_up(MouseButton::Left, cx.listener(release))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(release))
             .on_key_down(cx.listener(move |s, e: &KeyDownEvent, w, cx| {
                 if e.keystroke.key == "escape" {
                     w.remove_window()

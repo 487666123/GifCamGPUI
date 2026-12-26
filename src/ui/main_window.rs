@@ -63,10 +63,12 @@ impl Recorder {
     }
 
     pub(super) fn stats(&self) -> String {
-        if let Operation::Recording(rec) = &self.operation {
+        if matches!(self.operation, Operation::Opening) {
+            tr("正在打开…", "Opening…").into()
+        } else if let Operation::Recording(rec) = &self.operation {
             format!(
                 "{} {} · {:.1} s",
-                rec.count.load(Relaxed),
+                rec.count(),
                 tr("帧", "frames"),
                 rec.elapsed().as_secs_f32()
             )

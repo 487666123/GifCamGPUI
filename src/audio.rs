@@ -6,7 +6,7 @@ use std::{
     os::windows::fs::FileExt,
     sync::{
         Arc,
-        atomic::{AtomicU16, Ordering::Relaxed},
+        atomic::{AtomicU16, AtomicU64, Ordering::Relaxed},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -59,6 +59,8 @@ pub struct Clip {
 struct Track {
     file: File,
     frames: u64,
+    bytes: u64,
+    cache_bytes: Arc<AtomicU64>,
 }
 
 impl Track {
@@ -79,6 +81,9 @@ impl Track {
                 Err(e) => return Err(e),
             };
             pos += n as u64;
+            // 文件可能跳过静音段，按实际文件长度的增量统计。
+            self.cache_bytes.fetch_add(pos - self.bytes, Relaxed);
+            self.bytes = pos;
             // 只允许导出完整的双声道帧，后续写入失败时忽略残缺尾部。
             let end = pos / BLOCK as u64;
             if end > at {
@@ -112,7 +117,7 @@ impl Capture {
         format!("{name}: {error:#} ({status})")
     }
 
-    pub fn start(source: AudioSource, level: &Level) -> Self {
+    pub fn start(source: AudioSource, level: &Level, cache_bytes: &Arc<AtomicU64>) -> Self {
         let epoch = Instant::now();
         let mut capture = Self {
             epoch,
@@ -127,9 +132,15 @@ impl Capture {
             let (ready, wait) = mpsc::channel();
             let name = device.label(crate::ENGLISH.load(std::sync::atomic::Ordering::Relaxed));
             let level = level.clone();
+            let cache_bytes = cache_bytes.clone();
             match tempfile::tempfile().and_then(|file| {
                 thread::Builder::new().name("wasapi".into()).spawn(move || {
-                    let mut track = Track { file, frames: 0 };
+                    let mut track = Track {
+                        file,
+                        frames: 0,
+                        bytes: 0,
+                        cache_bytes,
+                    };
                     let result = listen(
                         device == AudioSource::System,
                         epoch,
@@ -158,6 +169,7 @@ impl Capture {
         offset: u64,
         duration: u64,
         clips: &mut Vec<Clip>,
+        cache_bytes: &mut u64,
     ) -> Result<()> {
         for worker in &self.workers {
             let _ = worker.stop.send(());
@@ -188,6 +200,8 @@ impl Capture {
                 length
             };
             if usable > 0 {
+                // 混音时同一文件可能被拆成多个片段，只统计一次。
+                *cache_bytes += track.bytes;
                 clips.push(Clip {
                     file: Arc::new(track.file),
                     start,
@@ -267,10 +281,13 @@ fn listen(
         let _ = ready.send(());
         let mut written = 0u64;
         loop {
-            let ending = !matches!(
+            let mut ending = !matches!(
                 stop.recv_timeout(Duration::from_millis(8)),
                 Err(mpsc::RecvTimeoutError::Timeout)
             );
+            if ending {
+                client.Stop()?;
+            }
             while reader.GetNextPacketSize()? > 0 {
                 let (mut data, mut count, mut flags, mut stamp) = (std::ptr::null_mut(), 0, 0, 0);
                 reader.GetBuffer(&mut data, &mut count, &mut flags, None, Some(&mut stamp))?;
@@ -301,12 +318,16 @@ fn listen(
                 result?;
                 released?;
                 written += u64::from(count);
+                // 写盘慢时队列可能一直非空，收到停止信号后只读完已缓存的包。
+                if !ending && !matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                    client.Stop()?;
+                    ending = true;
+                }
             }
             if ending {
                 break;
             }
         }
-        client.Stop()?;
     }
     Ok(())
 }

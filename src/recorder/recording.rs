@@ -2,7 +2,7 @@ use super::*;
 
 impl Recorder {
     pub(crate) fn record_shortcut(&mut self, resume: bool, w: &mut Window, cx: &mut Context<Self>) {
-        if self.positioning || matches!(self.operation, Operation::Selecting(_)) {
+        if self.positioning || !(self.operation.idle() || self.operation.recording()) {
             return;
         }
         let hwnd = self.hwnd;
@@ -24,10 +24,6 @@ impl Recorder {
 
     pub(crate) fn stop_recording(&mut self, cx: &mut Context<Self>) {
         if let Operation::Recording(rec) = &mut self.operation {
-            if self.cfg.auto_copy {
-                self.clipboard_at_stop
-                    .get_or_insert_with(Handle::clipboard_sequence);
-            }
             rec.stop();
             cx.notify();
         }
@@ -114,7 +110,6 @@ impl Recorder {
         if let Some(preview) = self.preview {
             let _ = preview.update(cx, |_, w, _| Handle::new(w).exclude(true));
         }
-        self.status.clear();
         // 线程创建成功不代表已有首帧。录制器继续持有原片，直到第一帧入库。
         let (film, cache) = if mode == StartMode::Fresh {
             (Film::default(), FrameCache::default())
@@ -125,7 +120,7 @@ impl Recorder {
             Ok((rec, result)) => {
                 self.invalidate_output();
                 self.cache = cache;
-                self.clipboard_at_stop = None;
+                self.status.clear();
                 self.operation = Operation::Recording(rec);
                 // 采集结束直接唤醒录制器，不依赖窗口是否可见或定时刷新是否执行。
                 cx.spawn(async move |this, cx| {
@@ -151,6 +146,10 @@ impl Recorder {
         result: Option<(Film, anyhow::Result<()>)>,
         cx: &mut Context<Self>,
     ) {
+        let Operation::Recording(rec) = &self.operation else {
+            return;
+        };
+        let clipboard_at_stop = rec.clipboard_at_stop();
         self.operation = Operation::Idle;
         self.hwnd.exclude(false);
         cx.notify();
@@ -178,12 +177,9 @@ impl Recorder {
         // 只给本次停录生成的成品登记请求，导入、切换格式和调整参数不触发。
         if self.cfg.auto_copy
             && recorded
+            && let Some(sequence) = clipboard_at_stop
             && let Some(job) = &mut self.output
         {
-            let sequence = self
-                .clipboard_at_stop
-                .take()
-                .unwrap_or_else(Handle::clipboard_sequence);
             job.copy_when_ready = Some(CopyRequest::Automatic(sequence));
         }
     }
@@ -197,6 +193,7 @@ impl Recorder {
             .add_filter("GIF", &["gif"]);
         let cfg = self.cfg.clone();
         self.operation = Operation::Opening;
+        cx.notify();
         cx.spawn_in(w, async move |this, cx| {
             let path = match path {
                 Some(p) => Some(p),
@@ -209,16 +206,11 @@ impl Recorder {
                 });
                 return;
             };
-            let _ = this.update(cx, |s, cx| {
-                s.status = tr("正在打开…", "Opening…").into();
-                cx.notify();
-            });
             let result = cx
                 .background_spawn(async move { frames::open(&path, &cfg) })
                 .await;
             let _ = this.update_in(cx, |s, w, cx| {
                 s.operation = Operation::Idle;
-                s.status.clear();
                 match result {
                     Ok(film) => s.confirm_discard(DiscardReason::Open, w, cx, move |s, _, cx| {
                         let (width, height) = frames::dimensions(&film);

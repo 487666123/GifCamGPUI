@@ -171,9 +171,18 @@ impl Shortcuts {
     }
 
     pub fn local_print_screen(self) -> u8 {
-        self.bindings()
+        let mask = self
+            .bindings()
             .into_iter()
-            .fold(0, |mask, binding| mask | binding.local_print_screen())
+            .fold(0, |mask, binding| mask | binding.local_print_screen());
+        // 截图键没有常规按下事件，Shift + 新建也要在前台窗口注册。
+        if self.new_recording.key.key == Code::PrintScreen
+            && let Some(key) = self.disk_new_key()
+        {
+            mask | Binding { key, global: false }.local_print_screen()
+        } else {
+            mask
+        }
     }
 
     pub fn disk_new_key(self) -> Option<HotKey> {

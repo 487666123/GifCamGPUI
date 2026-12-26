@@ -17,7 +17,15 @@ impl OutputJob {
     fn matches(&self, cfg: &Settings) -> bool {
         self.cfg.same_output(cfg)
             && !self.progress.cancel.load(Relaxed)
-            && !matches!(self.task.peek(), Some(Err(_)))
+            && match self.task.peek() {
+                None => true,
+                Some(Err(_)) => false,
+                // 临时成品可能已被移走或清理，下次保存、复制或预览时从原片重新生成。
+                Some(Ok(file)) => file
+                    .path
+                    .metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() == file.report.bytes),
+            }
     }
 }
 

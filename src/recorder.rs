@@ -90,6 +90,7 @@ enum DiscardReason {
 // 前台操作互斥，后台动图生成和预览可以独立进行。
 pub(crate) enum Operation {
     Idle,
+    Settings,
     Confirming,
     Opening,
     Selecting(Arc<AtomicBool>),
@@ -139,7 +140,6 @@ pub(crate) struct Recorder {
     cache: FrameCache,
     output: Option<OutputJob>,
     clipboard: Option<Arc<EncodedFile>>,
-    clipboard_at_stop: Option<u32>,
     toasts: Vec<Toast>,
     toast_animation: Option<Task<()>>,
     preview: Option<WindowHandle<ui::Preview>>,
@@ -244,7 +244,6 @@ impl Recorder {
             cache: FrameCache::default(),
             output: None,
             clipboard: None,
-            clipboard_at_stop: None,
             toasts: Vec::new(),
             toast_animation: None,
             preview: None,
@@ -321,7 +320,10 @@ impl Recorder {
             cx.notify();
         }
         while let Ok(evt) = GlobalHotKeyEvent::receiver().try_recv() {
-            if evt.state != HotKeyState::Pressed || !self.hwnd.enabled() {
+            if evt.state != HotKeyState::Pressed
+                || !self.hwnd.enabled()
+                || matches!(self.operation, Operation::Settings)
+            {
                 continue;
             }
             let keys = self.effective_shortcuts();
@@ -442,7 +444,7 @@ impl Recorder {
                 self.exit(false, w, cx);
                 return;
             }
-            Command::Settings => ui::settings(cx.weak_entity(), &self.cfg, self.region_area(), cx),
+            Command::Settings => self.open_settings(cx),
             Command::Preview => {
                 self.refresh_output(cx);
                 self.show_preview(w, cx);

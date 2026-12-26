@@ -266,7 +266,12 @@ pub(super) fn write(
             // 透明动画中，先清除上帧区域可能只需写入移动后的前景。长延时的
             // 续帧只有一个透明像素，无法替原帧清除整个区域。
             if shot.alpha && last.ms <= mux::MAX_MS {
+                // 有损模式下未写出的近似色仍要沿用旧值，试算清除方案前先保存该区域。
+                let mut saved = Vec::new();
                 for row in last.rect.rows(canvas.w) {
+                    if tolerance != 0 {
+                        saved.extend_from_slice(&previous[row.clone()]);
+                    }
                     previous[row].fill([0; 4]);
                 }
                 let cleared = changed_rect(&previous, current, canvas.w, tolerance)
@@ -276,6 +281,14 @@ pub(super) fn write(
                     rect = cleared;
                     blend =
                         prepare_pixels(&mut pixels, rect, canvas.w, &previous, current, tolerance);
+                } else if tolerance != 0 {
+                    for (row, old) in last
+                        .rect
+                        .rows(canvas.w)
+                        .zip(saved.chunks_exact(last.rect.w))
+                    {
+                        previous[row].copy_from_slice(old);
+                    }
                 }
             }
             writer.push(&last, dispose, config, progress)?;
@@ -284,12 +297,12 @@ pub(super) fn write(
             prepare_pixels(&mut pixels, canvas, canvas.w, &[], current, tolerance);
             (canvas, false)
         };
-        if previous.is_empty() || shot.alpha {
-            // 透明动画比较清除方案时改写了旧画布，重新建立完整参考图。
+        if previous.is_empty() || (shot.alpha && tolerance == 0) {
+            // 无损透明动画可直接用当前画面重建参考图。
             previous.clear();
             previous.extend_from_slice(current);
         } else {
-            // 录屏只更新写出的区域。有损模式跳过的近似块保留原参考色，
+            // 只更新写出的区域。有损模式跳过的近似块保留原参考色，
             // 避免逐帧微小的渐变一直被忽略。
             for (row, out) in rect.rows(canvas.w).zip(pixels.chunks_exact(rect.w)) {
                 if blend && tolerance != 0 && out.contains(&0) {

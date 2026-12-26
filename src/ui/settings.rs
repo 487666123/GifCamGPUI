@@ -20,7 +20,7 @@ use gpui::{prelude::*, *};
 use gpui_base::{Root, input::InputState};
 use numbers::Field;
 use shortcuts::{ShortcutError, Slot};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 struct Customize {
     position: [i32; 2],
@@ -30,6 +30,7 @@ struct Customize {
     owner: WeakEntity<Recorder>,
     focus: FocusHandle,
     _keys: Subscription,
+    held_actions: BTreeSet<String>,
     inputs: BTreeMap<Field, Entity<InputState>>,
     active: Option<Field>,
     page: Page,
@@ -66,7 +67,12 @@ const INK: u32 = 0x1d293b;
 const MUTED: u32 = 0x617086;
 const LINE: u32 = 0xd8dfe9;
 
-pub fn settings(owner: WeakEntity<Recorder>, cfg: &Settings, a: Area, cx: &mut App) {
+pub fn settings(
+    owner: WeakEntity<Recorder>,
+    cfg: &Settings,
+    a: Area,
+    cx: &mut App,
+) -> Task<anyhow::Result<WindowHandle<Root>>> {
     let cfg = cfg.clone();
     cx.open_window(dialog(cx, 480., 596.), move |w, cx| {
         let hwnd = Handle::new(w);
@@ -90,14 +96,13 @@ pub fn settings(owner: WeakEntity<Recorder>, cfg: &Settings, a: Area, cx: &mut A
             let inputs = Customize::inputs(&cfg, a, min_dimension, w, cx);
             cx.observe_window_activation(w, |s, w, cx| {
                 if !w.is_window_active() {
+                    s.held_actions.clear();
                     s.menu = None;
                     s.end_capture();
                     cx.notify();
                 }
             })
             .detach();
-            // 设置窗口需要收到原有的全局组合键，关闭时按主窗口当前配置恢复。
-            let _ = owner.update(cx, |app, _| app.suspend_shortcuts());
             let area = hwnd.outer();
             cx.observe_window_bounds(w, move |s, _, _| {
                 let area = hwnd.outer();
@@ -109,7 +114,7 @@ pub fn settings(owner: WeakEntity<Recorder>, cfg: &Settings, a: Area, cx: &mut A
             cx.on_release(|s, cx| {
                 let _ = s
                     .owner
-                    .update(cx, |app, cx| app.settings_closed(s.position, cx));
+                    .update(cx, |app, cx| app.settings_closed(Some(s.position), cx));
             })
             .detach();
             Customize {
@@ -120,6 +125,7 @@ pub fn settings(owner: WeakEntity<Recorder>, cfg: &Settings, a: Area, cx: &mut A
                 owner,
                 focus,
                 _keys: keys,
+                held_actions: BTreeSet::new(),
                 inputs,
                 active: None,
                 page: Page::General,
@@ -144,7 +150,6 @@ pub fn settings(owner: WeakEntity<Recorder>, cfg: &Settings, a: Area, cx: &mut A
         });
         cx.new(|cx| Root::new(view, w, cx))
     })
-    .detach_and_log_err(cx);
 }
 
 impl Customize {
@@ -288,6 +293,9 @@ impl Render for Customize {
             .text_size(px(13.))
             .font_family("Microsoft YaHei UI")
             .track_focus(&self.focus)
+            .capture_key_up(cx.listener(|s, event: &KeyUpEvent, _, _| {
+                s.held_actions.remove(&event.keystroke.key);
+            }))
             .child(
                 div()
                     .h(px(48.))

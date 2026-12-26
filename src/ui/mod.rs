@@ -14,7 +14,9 @@ pub use settings::settings;
 
 pub(crate) fn format_size(bytes: u64) -> String {
     const KB: u64 = 1024;
-    if bytes > 500 * KB {
+    if bytes >= KB * KB * KB {
+        format!("{:.2} GB", bytes as f64 / (KB * KB * KB) as f64)
+    } else if bytes > 500 * KB {
         format!("{:.2} MB", bytes as f64 / (KB * KB) as f64)
     } else if bytes < KB {
         format!("{bytes} B")

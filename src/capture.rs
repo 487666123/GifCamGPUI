@@ -13,7 +13,7 @@ use std::{
     ptr::null_mut,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
         mpsc::{self, RecvTimeoutError},
     },
     thread,
@@ -105,32 +105,68 @@ pub(crate) enum StartMode {
     Append,
 }
 
+struct Stop {
+    at: Instant,
+    clipboard: u32,
+}
+
+impl Stop {
+    fn now() -> Self {
+        Self {
+            at: Instant::now(),
+            clipboard: Handle::clipboard_sequence(),
+        }
+    }
+}
+
+struct CaptureProgress {
+    first: OnceLock<Instant>,
+    stopped: OnceLock<Stop>,
+    count: AtomicUsize,
+    cache_bytes: Arc<AtomicU64>,
+}
+
 pub struct Recording {
     pub source: CaptureSource,
     mode: StartMode,
     previous: Duration,
-    first: Arc<OnceLock<Instant>>,
-    pub count: Arc<AtomicUsize>,
+    progress: Arc<CaptureProgress>,
     pub level: crate::audio::Level,
     pub displayed_level: f32,
     stop: mpsc::Sender<()>,
-    stopped_at: Option<Duration>,
 }
 
 impl Recording {
+    pub fn count(&self) -> usize {
+        self.progress.count.load(Relaxed)
+    }
+
+    pub fn cache_bytes(&self) -> u64 {
+        self.progress.cache_bytes.load(Relaxed)
+    }
+
     pub fn replacing_previous(&self) -> bool {
-        self.mode == StartMode::Fresh && self.count.load(Relaxed) != 0
+        self.mode == StartMode::Fresh && self.count() != 0
     }
 
     // 帧数和时长都累计已有录制。等待采集首帧和两段之间的停顿不计时。
     pub fn elapsed(&self) -> Duration {
-        self.stopped_at.unwrap_or_else(|| {
-            self.previous + self.first.get().map_or(Duration::ZERO, Instant::elapsed)
-        })
+        self.previous
+            + self.progress.first.get().map_or(Duration::ZERO, |start| {
+                self.progress
+                    .stopped
+                    .get()
+                    .map_or_else(Instant::now, |stop| stop.at)
+                    .saturating_duration_since(*start)
+            })
     }
 
     pub fn stopping(&self) -> bool {
-        self.stopped_at.is_some()
+        self.progress.stopped.get().is_some()
+    }
+
+    pub fn clipboard_at_stop(&self) -> Option<u32> {
+        self.progress.stopped.get().map(|stop| stop.clipboard)
     }
 
     pub fn start(
@@ -142,25 +178,30 @@ impl Recording {
     ) -> Result<(Self, RecordingResult)> {
         let (stop, rx) = mpsc::channel();
         let (tx, result) = oneshot::channel();
-        let count = Arc::new(AtomicUsize::new(film.len()));
-        let meter = count.clone();
+        let progress = Arc::new(CaptureProgress {
+            first: OnceLock::new(),
+            stopped: OnceLock::new(),
+            count: AtomicUsize::new(film.len()),
+            cache_bytes: Arc::new(AtomicU64::new(film.cache_bytes)),
+        });
+        let meter = progress.clone();
         let level = crate::audio::Level::default();
         let audio_level = level.clone();
         let offset = film.duration_ms();
-        let first = Arc::new(OnceLock::new());
-        let capture_start = first.clone();
         thread::Builder::new()
             .name("capture".into())
             .spawn(move || {
-                let sound = crate::audio::Capture::start(cfg.audio, &audio_level);
-                let res = record(source, &cfg, &mut film, &meter, rx, cache, &capture_start);
+                let sound =
+                    crate::audio::Capture::start(cfg.audio, &audio_level, &meter.cache_bytes);
+                let res = record(source, &cfg, &mut film, &meter, rx, cache);
                 let duration = film.duration_ms().saturating_sub(offset);
                 film.has_recording |= duration > 0;
                 let audio = sound.finish(
-                    capture_start.get().copied(),
+                    meter.first.get().copied(),
                     offset,
                     duration,
                     &mut film.audio,
+                    &mut film.cache_bytes,
                 );
                 let res = match (res, audio) {
                     (Err(video), Err(audio)) => Err(anyhow::anyhow!("{video:#}\n{audio:#}")),
@@ -173,18 +214,15 @@ impl Recording {
             source,
             mode,
             previous: Duration::from_millis(offset),
-            first,
-            count,
+            progress,
             level,
             displayed_level: 0.,
             stop,
-            stopped_at: None,
         };
         Ok((recording, result))
     }
     pub fn stop(&mut self) {
-        if !self.stopping() {
-            self.stopped_at = Some(self.elapsed());
+        if self.progress.stopped.set(Stop::now()).is_ok() {
             let _ = self.stop.send(());
         }
     }
@@ -205,10 +243,9 @@ fn record(
     source: CaptureSource,
     cfg: &Settings,
     film: &mut Film,
-    count: &AtomicUsize,
+    progress: &CaptureProgress,
     rx: mpsc::Receiver<()>,
     cache: encode::FrameCache,
-    first: &OnceLock<Instant>,
 ) -> Result<()> {
     let period = Duration::from_secs_f64(1. / cfg.capture_fps() as f64);
     let _timer = (cfg.capture_fps() >= 60
@@ -225,7 +262,11 @@ fn record(
         rx,
         period,
         dimensions(film),
+        &progress.stopped,
         |now, size, buf| {
+            if progress.stopped.get().is_some_and(|stop| now >= stop.at) {
+                return Ok(());
+            }
             let shot = writer.store(size, buf, period.as_millis() as u64, false)?;
             if let Some(shot) = &shot {
                 used += shot.memory();
@@ -241,7 +282,7 @@ fn record(
                 cache.resize(cfg, used);
             }
             // 写入成功才启动本段计时。收到相同画面仍需计时，没收到画面则不动原片。
-            let start = *first.get_or_init(|| now);
+            let start = *progress.first.get_or_init(|| now);
             if let Some(shot) = shot {
                 // 按累计毫秒求差，避免逐帧截断造成音画错位。
                 let elapsed = now.duration_since(start).as_millis() as u64;
@@ -249,8 +290,9 @@ fn record(
                     s.ms = base + elapsed - last_ms;
                 }
                 encoder.warm(film, cfg);
-                film.shots.push(shot);
-                count.store(film.len(), Relaxed);
+                let bytes = film.push(shot);
+                progress.cache_bytes.fetch_add(bytes, Relaxed);
+                progress.count.store(film.len(), Relaxed);
                 last_ms = elapsed;
                 base = 0;
             }
@@ -258,15 +300,19 @@ fn record(
         },
     );
     // 无论正常停录还是超限、捕获异常，都为已接收的末帧补齐时长。
-    if let Some(start) = first.get()
+    if let Some(start) = progress.first.get()
         && let Some(s) = film.shots.last_mut()
     {
-        let end = result.as_ref().copied().unwrap_or_else(|_| Instant::now());
-        let elapsed = end.duration_since(*start).as_millis() as u64;
-        s.ms = base + (elapsed - last_ms).max(period.as_millis().min(10) as u64);
+        // 压缩、写盘或释放捕获会话可能耗时，按用户按下停止的时刻截断音视频。
+        let end = progress.stopped.get_or_init(Stop::now).at;
+        let elapsed = end.saturating_duration_since(*start).as_millis() as u64;
+        s.ms = base
+            + elapsed
+                .saturating_sub(last_ms)
+                .max(period.as_millis().min(10) as u64);
         encoder.warm(film, cfg);
     }
-    result.map(|_| ())
+    result
 }
 
 fn capture_loop(
@@ -275,8 +321,9 @@ fn capture_loop(
     rx: mpsc::Receiver<()>,
     period: Duration,
     mut canvas: (u32, u32),
+    stopped_at: &OnceLock<Stop>,
     mut accept: impl FnMut(Instant, (u32, u32), &[u8]) -> Result<()>,
-) -> Result<Instant> {
+) -> Result<()> {
     let mut screen = screen::ScreenCapture::default();
     let mut window = None;
     let mut next = Instant::now();
@@ -351,6 +398,7 @@ fn capture_loop(
             _ => break,
         }
     }
-    // 关闭 WGC 和释放显存可能耗时，停录时间要在资源析构前取。
-    Ok(Instant::now())
+    // 自动停录也在释放显存、收尾音频前记下时间和剪贴板序号。
+    stopped_at.get_or_init(Stop::now);
+    Ok(())
 }

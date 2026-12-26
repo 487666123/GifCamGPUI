@@ -22,18 +22,37 @@ impl Recorder {
     }
 
     pub(crate) fn effective_shortcuts(&self) -> Shortcuts {
+        // 暂停注册期间不能把原本全局的截图键改注册到前台窗口，否则关闭设置时会互相抢占。
+        if matches!(self.operation, Operation::Settings) {
+            return self.cfg.shortcuts;
+        }
         self.hotkeys.effective(self.cfg.shortcuts)
     }
 
-    pub(crate) fn suspend_shortcuts(&mut self) {
+    pub(super) fn open_settings(&mut self, cx: &mut Context<Self>) {
+        // 从托盘打开时系统可能只禁用隐藏的主窗口，悬浮条仍会收到操作。
+        self.operation = Operation::Settings;
         self.hotkeys.suspend();
+        let opening = ui::settings(cx.weak_entity(), &self.cfg, self.region_area(), cx);
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = opening.await {
+                let _ = this.update(cx, |s, cx| {
+                    s.settings_closed(None, cx);
+                    s.hwnd.error(&error.to_string());
+                });
+            }
+        })
+        .detach();
     }
 
-    pub(crate) fn settings_closed(&mut self, position: [i32; 2], cx: &mut Context<Self>) {
+    pub(crate) fn settings_closed(&mut self, position: Option<[i32; 2]>, cx: &mut Context<Self>) {
+        self.operation = Operation::Idle;
         self.hotkeys.restore(self.cfg.shortcuts, &mut self.status);
         self.sync_preview_shortcut(cx);
-        self.cfg.settings_position = Some(position);
-        self.persist();
+        if let Some(position) = position {
+            self.cfg.settings_position = Some(position);
+            self.persist();
+        }
         cx.notify();
     }
 

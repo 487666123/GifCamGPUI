@@ -137,6 +137,13 @@ impl Customize {
     pub(super) fn key(&mut self, event: &KeystrokeEvent, w: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
+        // 拦截器没有按键重复标志，长按确认或取消不能继续操作下一层界面。
+        if matches!(key, "enter" | "escape" | "space") && !self.held_actions.insert(key.to_owned())
+        {
+            cx.stop_propagation();
+            w.prevent_default();
+            return;
+        }
         if let Some(slot) = self.capturing {
             self.end_capture();
             match key {
