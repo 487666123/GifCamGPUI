@@ -1,4 +1,4 @@
-use super::{Cached, Options, Shot, index_frame};
+use super::{Cached, FrameReader, Options, Shot, index_frame};
 use anyhow::Result;
 use gif::{DisposalMethod, Frame};
 use std::{borrow::Cow, collections::HashMap, sync::Arc};
@@ -67,7 +67,12 @@ pub(super) struct Prepared<'a> {
 }
 
 impl<'a> Prepared<'a> {
-    pub fn new(shot: &Shot, options: Options, cached: Option<&'a Cached>) -> Result<Self> {
+    pub fn new(
+        reader: &mut FrameReader,
+        shot: &Shot,
+        options: Options,
+        cached: Option<&'a Cached>,
+    ) -> Result<Self> {
         if let Some(cache) = cached {
             return Ok(Self {
                 image: cache.image.clone(),
@@ -75,7 +80,7 @@ impl<'a> Prepared<'a> {
             });
         }
         Ok(Self {
-            image: Arc::new(index_frame(shot, options)?),
+            image: Arc::new(index_frame(reader, shot, options)?),
             cached: None,
         })
     }

@@ -2,7 +2,9 @@ mod main_window;
 mod preview;
 mod profile;
 mod settings;
+mod toolbar;
 pub(crate) use main_window::SidebarScroll;
+pub(crate) use toolbar::toolbar;
 
 use gpui::{prelude::*, *};
 pub use preview::{Preview, preview};

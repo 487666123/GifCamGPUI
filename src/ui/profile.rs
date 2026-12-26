@@ -1,7 +1,7 @@
 use super::{dialog, format_size, header, window_frame};
 use crate::{
     encode::{Output, Report},
-    native::{Handle, WindowShape},
+    native::{Handle, Layout, WindowShape},
     tr,
 };
 use gpui::{prelude::*, *};
@@ -42,7 +42,7 @@ pub fn profile(report: Arc<Report>, cx: &mut App) {
 
 impl Render for Profile {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        Handle::new(w).shape(&mut self.shape, false);
+        Handle::new(w).shape(&mut self.shape, Layout::Panel);
         let gif = self.report.format == Output::Gif;
         let mut title = format!(
             "{} {}   ·   {} {}   ·   {}",
@@ -52,6 +52,9 @@ impl Render for Profile {
             tr("帧", "frames"),
             format_size(self.report.bytes)
         );
+        if let Some(encoder) = self.report.encoder {
+            title += &format!("   ·   {encoder}");
+        }
         if gif {
             title += &format!(
                 "   ·   {} {}/{}",

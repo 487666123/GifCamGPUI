@@ -2,16 +2,16 @@ mod window;
 
 use crate::{
     encode,
-    frames::{Film, Shot, memory},
-    native::{Area, Handle, TargetWindow},
+    frames::{Film, FrameWriter, memory},
+    native::{Area, Handle, Surface, TargetWindow},
     settings::Settings,
 };
 use anyhow::{Context, Result, ensure};
-use image::RgbaImage;
+use futures::channel::oneshot;
 use std::{
     ptr::null_mut,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering::Relaxed},
         mpsc::{self, RecvTimeoutError},
     },
@@ -22,103 +22,28 @@ use windows_sys::Win32::{Graphics::Gdi::*, UI::WindowsAndMessaging::*};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum CaptureMode {
+    Unselected,
     Region,
     FullScreen,
     Window(TargetWindow),
 }
 
-// 直接让 GDI 写入自顶向下的 DIB，尺寸不变时复用设备上下文与位图。
-#[derive(Default)]
-struct Surface {
-    screen: HDC,
-    dc: HDC,
-    bitmap: HBITMAP,
-    original: HGDIOBJ,
-    ptr: *mut u8,
-    w: i32,
-    h: i32,
-}
-
-impl Drop for Surface {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.original.is_null() {
-                SelectObject(self.dc, self.original);
-            }
-            if !self.bitmap.is_null() {
-                DeleteObject(self.bitmap);
-            }
-            if !self.dc.is_null() {
-                DeleteDC(self.dc);
-            }
-            if !self.screen.is_null() {
-                ReleaseDC(null_mut(), self.screen);
-            }
-        }
-    }
+// 普通录制框跟随主窗口移动；独立选区和全屏使用录制开始时的屏幕坐标。
+#[derive(Clone, Copy)]
+pub enum CaptureSource {
+    Frame(Handle),
+    Screen(Area),
+    Window(TargetWindow),
 }
 
 impl Surface {
-    fn new(w: i32, h: i32) -> Result<Self> {
-        ensure!(
-            w > 0 && h > 0 && w <= 65535 && h <= 65535 && (w as i64 * h as i64) <= 100_000_000,
-            "{}",
-            crate::tr("录制区域尺寸无效", "Invalid capture dimensions")
-        );
-        let mut s = Self {
-            w,
-            h,
-            ..Default::default()
-        };
-        unsafe {
-            s.screen = GetDC(null_mut());
-            ensure!(
-                !s.screen.is_null(),
-                "{}",
-                crate::tr("无法访问屏幕", "Cannot access the screen")
-            );
-            s.dc = CreateCompatibleDC(s.screen);
-            ensure!(
-                !s.dc.is_null(),
-                "{}",
-                crate::tr("无法创建设备上下文", "Cannot create a device context")
-            );
-            let info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut ptr = null_mut();
-            s.bitmap = CreateDIBSection(s.screen, &info, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
-            ensure!(
-                !s.bitmap.is_null() && !ptr.is_null(),
-                "{}",
-                crate::tr("分配录制缓冲区失败", "Cannot allocate capture buffer")
-            );
-            s.original = SelectObject(s.dc, s.bitmap);
-            ensure!(
-                !s.original.is_null(),
-                "{}",
-                crate::tr("选择录制位图失败", "Cannot select capture bitmap")
-            );
-            s.ptr = ptr.cast();
-        }
-        Ok(s)
-    }
     fn grab(&mut self, a: Area, cursor: bool) -> Result<&[u8]> {
         ensure!(
             a.w > 0 && a.h > 0,
             "{}",
             crate::tr("请扩大录制区域", "Enlarge the capture area")
         );
-        if self.w != a.w || self.h != a.h {
+        if self.size() != (a.w, a.h) {
             *self = Self::new(a.w, a.h)?;
         }
         unsafe {
@@ -166,8 +91,7 @@ impl Surface {
                     }
                 }
             }
-            GdiFlush();
-            let buf = std::slice::from_raw_parts_mut(self.ptr, a.w as usize * a.h as usize * 4);
+            let buf = self.bytes_mut();
             // BI_RGB 不保证第四个字节有效，统一为不透明再比较。
             for p in buf.as_chunks_mut::<4>().0 {
                 p[3] = 255;
@@ -177,58 +101,109 @@ impl Surface {
     }
 }
 
+pub type RecordingResult = oneshot::Receiver<(Film, Result<()>)>;
+
 pub struct Recording {
-    pub started: Instant,
+    pub source: CaptureSource,
+    previous: Duration,
+    first: Arc<OnceLock<Instant>>,
     pub count: Arc<AtomicUsize>,
+    pub level: crate::audio::Level,
+    pub displayed_level: f32,
     stop: mpsc::Sender<()>,
-    pub result: mpsc::Receiver<(Film, Result<()>)>,
+    stopped_at: Option<Duration>,
 }
 
 impl Recording {
+    // 帧数和时长都累计已有录制。等待采集首帧和两段之间的停顿不计时。
+    pub fn elapsed(&self) -> Duration {
+        self.stopped_at.unwrap_or_else(|| {
+            self.previous + self.first.get().map_or(Duration::ZERO, Instant::elapsed)
+        })
+    }
+
+    pub fn stopping(&self) -> bool {
+        self.stopped_at.is_some()
+    }
+
     pub fn start(
-        hwnd: Handle,
-        mode: CaptureMode,
+        source: CaptureSource,
         cfg: Settings,
         mut film: Film,
         cache: encode::FrameCache,
-    ) -> Result<Self> {
+    ) -> Result<(Self, RecordingResult)> {
         let (stop, rx) = mpsc::channel();
-        let (tx, result) = mpsc::channel();
+        let (tx, result) = oneshot::channel();
         let count = Arc::new(AtomicUsize::new(film.len()));
         let meter = count.clone();
-        let started = Instant::now();
+        let level = crate::audio::Level::default();
+        let audio_level = level.clone();
+        let offset = film.duration_ms();
+        let first = Arc::new(OnceLock::new());
+        let capture_start = first.clone();
         thread::Builder::new()
             .name("capture".into())
             .spawn(move || {
-                let res = record(hwnd, mode, &cfg, &mut film, &meter, rx, cache);
+                let sound = crate::audio::Capture::start(cfg.audio, &audio_level);
+                let res = record(source, &cfg, &mut film, &meter, rx, cache, &capture_start);
+                let duration = film.duration_ms().saturating_sub(offset);
+                film.has_recording |= duration > 0;
+                let audio = sound.finish(
+                    capture_start.get().copied(),
+                    offset,
+                    duration,
+                    &mut film.audio,
+                );
+                let res = res.and(audio);
                 let _ = tx.send((film, res));
             })?;
-        Ok(Self {
-            started,
+        let recording = Self {
+            source,
+            previous: Duration::from_millis(offset),
+            first,
             count,
+            level,
+            displayed_level: 0.,
             stop,
-            result,
-        })
+            stopped_at: None,
+        };
+        Ok((recording, result))
     }
     pub fn stop(&mut self) {
-        let _ = self.stop.send(());
+        if !self.stopping() {
+            self.stopped_at = Some(self.elapsed());
+            let _ = self.stop.send(());
+        }
+    }
+}
+
+// 高帧率下缩短 Windows 定时器粒度，离开采集循环时立即释放。
+struct CaptureTimer;
+
+impl Drop for CaptureTimer {
+    fn drop(&mut self) {
+        unsafe {
+            windows::Win32::Media::timeEndPeriod(1);
+        }
     }
 }
 
 fn record(
-    hwnd: Handle,
-    mode: CaptureMode,
+    source: CaptureSource,
     cfg: &Settings,
     film: &mut Film,
     count: &AtomicUsize,
     rx: mpsc::Receiver<()>,
     cache: encode::FrameCache,
+    first: &OnceLock<Instant>,
 ) -> Result<()> {
-    let period = Duration::from_secs_f64(1. / cfg.fps[cfg.rate] as f64);
+    let period = Duration::from_secs_f64(1. / cfg.capture_fps() as f64);
+    let _timer = (cfg.capture_fps() > 60
+        && unsafe { windows::Win32::Media::timeBeginPeriod(1) } == 0)
+        .then(|| CaptureTimer);
     let mut surface = Surface::default();
-    let screen = (mode == CaptureMode::FullScreen).then(|| hwnd.screen());
-    let mut window = match mode {
-        CaptureMode::Window(target) => Some((
+    let mut window = match source {
+        CaptureSource::Window(target) => Some((
             target,
             window::WindowCapture::start(target, cfg.cursor)
                 .context(crate::tr("无法启动窗口录制", "Cannot start window capture"))?,
@@ -237,15 +212,12 @@ fn record(
     };
     let mut encoder = encode::PreEncoder::new(film, cache.clone());
     let mut used = memory(film);
-    let mut previous = film.last().map(Shot::pixels).transpose()?;
+    let mut writer = FrameWriter::new(cfg.disk, film.last())?;
     let mut next = Instant::now();
-    let mut last = next;
-    let mut received = false;
+    let waiting_since = next;
+    let mut last_ms = 0;
     let mut base = film.last().map_or(0, |f| f.ms);
     loop {
-        if hwnd.minimized() && mode == CaptureMode::Region {
-            break;
-        }
         let now = Instant::now();
         let (w, h, buf) = if let Some((target, capture)) = &mut window {
             if !target.available() {
@@ -253,7 +225,7 @@ fn record(
             }
             let Some(sample) = capture.grab()? else {
                 ensure!(
-                    received || last.elapsed() < Duration::from_secs(5),
+                    first.get().is_some() || waiting_since.elapsed() < Duration::from_secs(5),
                     "{}",
                     crate::tr(
                         "未收到窗口画面，请还原或重新选择窗口。",
@@ -261,7 +233,7 @@ fn record(
                     )
                 );
                 if !matches!(
-                    rx.recv_timeout(if received {
+                    rx.recv_timeout(if first.get().is_some() {
                         period
                     } else {
                         Duration::from_millis(5)
@@ -275,18 +247,23 @@ fn record(
             };
             sample
         } else {
-            let a = screen.unwrap_or_else(|| hwnd.area());
+            let a = match source {
+                CaptureSource::Frame(hwnd) if hwnd.minimized() => break,
+                CaptureSource::Frame(hwnd) => hwnd.area(),
+                CaptureSource::Screen(area) => area,
+                CaptureSource::Window(_) => unreachable!(),
+            };
             (a.w, a.h, surface.grab(a, cfg.cursor)?)
         };
-        received = true;
-        if let Some(s) = film.last_mut() {
-            s.ms = base + now.duration_since(last).as_millis() as u64;
+        // 先把整段经过时间换算成毫秒，再求差，避免每帧截断导致音画逐渐错位。
+        let elapsed = now.duration_since(*first.get_or_init(|| now)).as_millis() as u64;
+        if let Some(s) = film.shots.last_mut() {
+            s.ms = base + elapsed - last_ms;
         }
-        if !previous
-            .as_ref()
-            .is_some_and(|p| p.width() == w as u32 && p.as_raw() == buf)
+        if let Some(shot) =
+            writer.store((w as u32, h as u32), buf, period.as_millis() as u64, false)?
         {
-            used += buf.len();
+            used += shot.memory();
             cache.resize(cfg, used);
             ensure!(
                 cfg.disk || used <= cfg.limit_mb * 1048576,
@@ -297,15 +274,10 @@ fn record(
                     "Recording stopped at the frame memory limit. Save now or switch to disk storage to continue."
                 )
             );
-            let image = RgbaImage::from_raw(w as u32, h as u32, buf.to_vec())
-                .context(crate::tr("像素大小不匹配", "Pixel buffer size mismatch"))?;
-            let image = Arc::new(image);
-            let shot = Shot::new(image.clone(), period.as_millis() as u64, cfg.disk, false)?;
-            previous = Some(image);
             encoder.warm(film, cfg);
-            film.push(shot);
+            film.shots.push(shot);
             count.store(film.len(), Relaxed);
-            last = now;
+            last_ms = elapsed;
             base = 0;
         }
         next += period;
@@ -318,8 +290,11 @@ fn record(
             _ => break,
         }
     }
-    if received && let Some(s) = film.last_mut() {
-        s.ms = base + last.elapsed().as_millis().max(10) as u64;
+    if let Some(start) = first.get()
+        && let Some(s) = film.shots.last_mut()
+    {
+        s.ms = base
+            + (start.elapsed().as_millis() as u64 - last_ms).max(period.as_millis().min(10) as u64);
     }
     encoder.warm(film, cfg);
     Ok(())

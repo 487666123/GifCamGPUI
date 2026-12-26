@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod audio;
 mod capture;
 mod encode;
 mod frames;
@@ -7,6 +8,7 @@ mod icons;
 mod native;
 mod recorder;
 mod settings;
+mod shortcuts;
 mod ui;
 
 use gpui::{prelude::*, *};
@@ -23,6 +25,11 @@ fn tr(zh: &'static str, en: &'static str) -> &'static str {
 fn main() {
     gpui_platform::application().run(|cx| {
         gpui_base::init(cx);
+        // 悬浮条模式从一开始就隐藏主窗口，避免首帧提交前短暂显示系统阴影。
+        let settings = settings::Settings::load();
+        let show_frame = !settings
+            .as_ref()
+            .is_ok_and(|cfg| cfg.border_only || cfg.selection != settings::SavedSelection::Region);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -37,11 +44,13 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 titlebar: None,
+                show: show_frame,
+                focus: show_frame,
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(222.), px(TITLE + BUTTON_HEIGHT * 2. + GAP * 3.))),
                 ..Default::default()
             },
-            |w, cx| cx.new(|cx| Recorder::new(w, cx)),
+            move |w, cx| cx.new(|cx| Recorder::new(settings, w, cx)),
         )
         .detach_and_log_err(cx);
         cx.activate(true);

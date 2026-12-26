@@ -1,6 +1,6 @@
 use super::{Progress, Stat, video::timeline};
 use crate::{
-    frames::{Shot, dimensions},
+    frames::{FrameReader, Shot, dimensions},
     settings::{Settings, scale_size},
     tr,
 };
@@ -52,6 +52,8 @@ pub(super) fn write(
     config.lossless = cfg.webp.lossless.into();
     config.quality = cfg.webp.quality as f32;
     config.method = cfg.webp.compression as i32;
+    // 让 libwebp 在单帧内部并行处理，帧间差分和时间戳仍按顺序提交。
+    config.thread_level = 1;
     let mut picture = webp::WebPPicture::new().ok().context(init)?;
     picture.width = w as i32;
     picture.height = h as i32;
@@ -71,10 +73,21 @@ pub(super) fn write(
         picture,
         data: webp::WebPData::default(),
     };
-    let fps = cfg.webp_fps();
+    // Windows 小端内存中的 ARGB 与录制的 BGRA 一致。整个动图复用同一块输入缓冲区。
+    ensure!(
+        unsafe { webp::WebPPictureAlloc(&mut anim.picture) } != 0,
+        "{init}"
+    );
+    ensure!(
+        !anim.picture.argb.is_null() && anim.picture.argb_stride == w as i32,
+        "{init}"
+    );
+    let frame_bytes = w as usize * h as usize * 4;
+    let fps = cfg.capped_fps(cfg.webp.fps);
     let timestamp = |i: u64| i32::try_from((i * 1000 + u64::from(fps) / 2) / u64::from(fps));
+    let mut reader = FrameReader::default();
     let count = timeline(film, fps, progress, |shot, frames| {
-        let img = shot.canvas(source)?;
+        let img = reader.canvas(shot, source)?;
         let scaled;
         let pixels = if source == (w, h) {
             img.as_raw()
@@ -82,13 +95,10 @@ pub(super) fn write(
             scaled = resize(&*img, w, h, FilterType::Triangle);
             scaled.as_raw()
         };
-        // BGRA 数据按行紧密排列，导入时复制到 picture 自有缓冲区。
+        // WebPPictureImportBGRA 会在每帧释放并重新分配整张位图。
+        ensure!(pixels.len() >= frame_bytes, "{failed}");
         unsafe {
-            ensure!(
-                webp::WebPPictureImportBGRA(&mut anim.picture, pixels.as_ptr(), (w * 4) as i32)
-                    != 0,
-                "{failed}"
-            );
+            ptr::copy_nonoverlapping(pixels.as_ptr(), anim.picture.argb.cast::<u8>(), frame_bytes);
         }
         // WebP 单帧时长只有 24 位，超长静止画面分段提交。
         for i in frames.step_by(fps as usize * 14_400) {

@@ -1,9 +1,15 @@
+mod shortcuts;
+
 use super::{dialog, window_frame};
 use crate::{
     Recorder,
     icons::{self, Icon},
-    native::{Area, Handle, WindowShape},
-    settings::{GifSettings, Mode, ScaleFilter, Settings, WebpSettings},
+    native::{Area, Handle, Layout, WindowShape},
+    settings::{
+        AudioSource, CloseAction, GifSettings, MAX_FPS, Mode, Mp4Settings, ScaleFilter, Settings,
+        VideoPreset, WebpSettings,
+    },
+    shortcuts::Shortcuts,
     tr,
 };
 use gpui::{prelude::*, *};
@@ -11,11 +17,14 @@ use gpui_base::{
     Root,
     input::{self, Input, InputAccessibility, InputEditorStyle, InputEvent, InputState},
 };
+use shortcuts::Slot;
 use std::{collections::BTreeMap, rc::Rc};
 
 struct Customize {
+    position: [i32; 2],
     shape: Option<WindowShape>,
     english: bool,
+    auto_limit: bool,
     owner: WeakEntity<Recorder>,
     focus: FocusHandle,
     _keys: Subscription,
@@ -25,8 +34,20 @@ struct Customize {
     mode: Mode,
     filter: ScaleFilter,
     lossless: bool,
-    dropdown_focus: [FocusHandle; 3],
+    video_preset: VideoPreset,
+    hardware_acceleration: bool,
+    hardware_focus: FocusHandle,
+    audio_kbps: u32,
+    close_action: CloseAction,
+    audio: AudioSource,
+    min_dimension: u32,
+    dropdown_focus: [FocusHandle; 7],
     menu: Option<(Dropdown, usize)>,
+    shortcuts: Shortcuts,
+    shortcut_focus: [FocusHandle; 8],
+    global_focus: [FocusHandle; 8],
+    capturing: Option<Slot>,
+    shortcut_error: Option<String>,
 }
 
 const MODES: [(Mode, &str, &str); 6] = [
@@ -45,6 +66,25 @@ const FILTERS: [ScaleFilter; 4] = [
     ScaleFilter::Lanczos3,
 ];
 
+const CLOSE_ACTIONS: [(CloseAction, &str, &str); 3] = [
+    (CloseAction::Ask, "每次询问", "Ask every time"),
+    (CloseAction::Tray, "隐藏到系统托盘", "Hide to system tray"),
+    (CloseAction::Exit, "退出程序", "Exit application"),
+];
+
+const AUDIO_SOURCES: [AudioSource; 4] = [
+    AudioSource::Off,
+    AudioSource::System,
+    AudioSource::Microphone,
+    AudioSource::Both,
+];
+
+const VIDEO_PRESETS: [(VideoPreset, &str, &str); 3] = [
+    (VideoPreset::Fast, "速度优先", "Faster encoding"),
+    (VideoPreset::Balanced, "均衡", "Balanced"),
+    (VideoPreset::Quality, "画质优先", "Higher quality"),
+];
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Field {
     F1,
@@ -61,6 +101,10 @@ enum Field {
     WebpCompression,
     WebpScale,
     WebpFps,
+    Mp4Bitrate,
+    Mp4Scale,
+    Mp4Fps,
+    Mp4KeySeconds,
 }
 
 const PRESETS: [Field; 3] = [Field::F1, Field::F2, Field::F3];
@@ -70,6 +114,10 @@ enum Dropdown {
     Palette,
     Filter,
     WebpMode,
+    VideoPreset,
+    Mp4Audio,
+    CloseAction,
+    Audio,
 }
 
 impl Dropdown {
@@ -78,6 +126,10 @@ impl Dropdown {
             Self::Palette => MODES.len(),
             Self::Filter => FILTERS.len(),
             Self::WebpMode => 2,
+            Self::VideoPreset => VIDEO_PRESETS.len(),
+            Self::Mp4Audio => Mp4Settings::AUDIO_RATES.len(),
+            Self::CloseAction => CLOSE_ACTIONS.len(),
+            Self::Audio => AUDIO_SOURCES.len(),
         }
     }
 }
@@ -86,6 +138,9 @@ impl Dropdown {
 enum Control {
     Number(Field),
     Select(Dropdown),
+    Hardware,
+    Shortcut(Slot),
+    Global(Slot),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -93,10 +148,18 @@ enum Page {
     General,
     Gif,
     Webp,
+    Mp4,
+    Shortcuts,
 }
 
 impl Page {
-    const ALL: [Self; 3] = [Self::General, Self::Gif, Self::Webp];
+    const ALL: [Self; 5] = [
+        Self::General,
+        Self::Gif,
+        Self::Webp,
+        Self::Mp4,
+        Self::Shortcuts,
+    ];
 
     // 控件顺序同时用于键盘导航、初始化和按页恢复默认值。
     fn controls(self) -> &'static [Control] {
@@ -104,6 +167,8 @@ impl Page {
         use Field::*;
         match self {
             Self::General => &[
+                Select(Dropdown::CloseAction),
+                Select(Dropdown::Audio),
                 Number(F1),
                 Number(F2),
                 Number(F3),
@@ -126,13 +191,40 @@ impl Page {
                 Number(WebpScale),
                 Number(WebpFps),
             ],
+            Self::Mp4 => &[
+                Select(Dropdown::VideoPreset),
+                Number(Mp4Bitrate),
+                Number(Mp4Scale),
+                Number(Mp4Fps),
+                Select(Dropdown::Mp4Audio),
+                Number(Mp4KeySeconds),
+                Control::Hardware,
+            ],
+            Self::Shortcuts => &[
+                Control::Shortcut(Slot::Record),
+                Control::Global(Slot::Record),
+                Control::Shortcut(Slot::Resume),
+                Control::Global(Slot::Resume),
+                Control::Shortcut(Slot::Select),
+                Control::Global(Slot::Select),
+                Control::Shortcut(Slot::Visibility),
+                Control::Global(Slot::Visibility),
+                Control::Shortcut(Slot::Border),
+                Control::Global(Slot::Border),
+                Control::Shortcut(Slot::New),
+                Control::Global(Slot::New),
+                Control::Shortcut(Slot::Save),
+                Control::Global(Slot::Save),
+                Control::Shortcut(Slot::Preview),
+                Control::Global(Slot::Preview),
+            ],
         }
     }
 
     fn fields(self) -> impl Iterator<Item = Field> {
         self.controls().iter().filter_map(|c| match c {
             Control::Number(i) => Some(*i),
-            Control::Select(_) => None,
+            _ => None,
         })
     }
 }
@@ -186,16 +278,19 @@ impl Field {
 
     fn details(self) -> (&'static str, &'static str, u32, u32) {
         match self {
-            Self::F1 => ("F1", "F1", 1, 100),
-            Self::F2 => ("F2", "F2", 1, 100),
-            Self::F3 => ("F3", "F3", 1, 100),
+            Self::F1 => ("F1", "F1", 1, MAX_FPS),
+            Self::F2 => ("F2", "F2", 1, MAX_FPS),
+            Self::F3 => ("F3", "F3", 1, MAX_FPS),
             Self::Memory => ("帧内存上限", "Frame memory limit", 16, 65536),
             Self::Width => ("宽度", "Width", 64, 16384),
             Self::Height => ("高度", "Height", 64, 16384),
             Self::Colors => ("颜色上限", "Max colors", 2, 256),
-            Self::Scale | Self::WebpScale => ("导出缩放", "Scale", 10, 100),
+            Self::Scale | Self::WebpScale | Self::Mp4Scale => ("导出缩放", "Scale", 10, 100),
             Self::Upscale => ("最近邻放大", "Upscale (nearest)", 100, 1000),
-            Self::Fps | Self::WebpFps => ("帧率上限", "FPS limit", 0, 100),
+            Self::Fps => ("帧率上限", "FPS limit", 0, GifSettings::MAX_FPS),
+            Self::WebpFps | Self::Mp4Fps => ("帧率上限", "FPS limit", 0, MAX_FPS),
+            Self::Mp4Bitrate => ("目标视频码率", "Target video bitrate", 0, 80),
+            Self::Mp4KeySeconds => ("关键帧间隔", "Keyframe interval", 1, 10),
             Self::WebpQuality => ("图像质量", "Quality", 0, 100),
             Self::WebpCompression => ("压缩等级", "Compression level", 0, 6),
         }
@@ -217,14 +312,22 @@ impl Field {
             Self::WebpCompression => cfg.webp.compression,
             Self::WebpScale => cfg.webp.scale,
             Self::WebpFps => cfg.webp.fps,
+            Self::Mp4Bitrate => cfg.mp4.bitrate_mbps,
+            Self::Mp4Scale => cfg.mp4.scale,
+            Self::Mp4Fps => cfg.mp4.fps,
+            Self::Mp4KeySeconds => cfg.mp4.key_seconds,
         }
     }
 }
 
 pub fn settings(owner: WeakEntity<Recorder>, cfg: &Settings, a: Area, cx: &mut App) {
     let cfg = cfg.clone();
-    cx.open_window(dialog(cx, 480., 546.), move |w, cx| {
-        Handle::new(w).setup();
+    cx.open_window(dialog(cx, 480., 596.), move |w, cx| {
+        let hwnd = Handle::new(w);
+        hwnd.setup();
+        if let Some(position) = cfg.settings_position {
+            hwnd.restore_settings_position(position);
+        }
         w.set_window_title(tr("GifCam GPUI · 设置", "GifCam GPUI · Settings"));
         let focus = cx.focus_handle();
         focus.focus(w, cx);
@@ -237,11 +340,16 @@ pub fn settings(owner: WeakEntity<Recorder>, cfg: &Settings, a: Area, cx: &mut A
                     listener(event, w, cx);
                 }
             });
+            let min_dimension = if cfg.border_only { 8 } else { 64 };
             let inputs: BTreeMap<_, _> = Page::ALL
                 .into_iter()
                 .flat_map(Page::fields)
                 .map(|i| {
-                    let value = i.initial(&cfg, a.w.max(64) as u32, a.h.max(64) as u32);
+                    let value = i.initial(
+                        &cfg,
+                        a.w.max(min_dimension) as u32,
+                        a.h.max(min_dimension) as u32,
+                    );
                     let input = cx.new(|cx| {
                         let mut state = InputState::new(w, cx)
                             .default_value(value.to_string())
@@ -260,6 +368,7 @@ pub fn settings(owner: WeakEntity<Recorder>, cfg: &Settings, a: Area, cx: &mut A
                     });
                     cx.subscribe(&input, move |s, _, event: &InputEvent, cx| {
                         match event {
+                            InputEvent::Change if i == Field::Memory => s.auto_limit = false,
                             InputEvent::Focus => s.active = Some(i),
                             InputEvent::Blur if s.active == Some(i) => s.active = None,
                             _ => {}
@@ -271,14 +380,34 @@ pub fn settings(owner: WeakEntity<Recorder>, cfg: &Settings, a: Area, cx: &mut A
                 })
                 .collect();
             cx.observe_window_activation(w, |s, w, cx| {
-                if !w.is_window_active() && s.menu.take().is_some() {
+                if !w.is_window_active() {
+                    s.menu = None;
+                    s.end_capture();
                     cx.notify();
                 }
             })
             .detach();
+            // 设置窗口需要收到原有的全局组合键，关闭时按主窗口当前配置恢复。
+            let _ = owner.update(cx, |app, _| app.suspend_shortcuts());
+            let area = hwnd.outer();
+            cx.observe_window_bounds(w, move |s, _, _| {
+                let area = hwnd.outer();
+                if !hwnd.minimized() && area.w > 0 && area.h > 0 {
+                    s.position = [area.x, area.y];
+                }
+            })
+            .detach();
+            cx.on_release(|s, cx| {
+                let _ = s
+                    .owner
+                    .update(cx, |app, cx| app.settings_closed(s.position, cx));
+            })
+            .detach();
             Customize {
+                position: [area.x, area.y],
                 shape: None,
                 english: cfg.english,
+                auto_limit: cfg.auto_limit,
                 owner,
                 focus,
                 _keys: keys,
@@ -288,8 +417,20 @@ pub fn settings(owner: WeakEntity<Recorder>, cfg: &Settings, a: Area, cx: &mut A
                 mode: cfg.gif.mode,
                 filter: cfg.gif.filter,
                 lossless: cfg.webp.lossless,
+                video_preset: cfg.mp4.preset,
+                hardware_acceleration: cfg.mp4.hardware_acceleration,
+                hardware_focus: cx.focus_handle(),
+                audio_kbps: cfg.mp4.audio_kbps,
+                close_action: cfg.close_action,
+                audio: cfg.audio,
+                min_dimension: min_dimension as u32,
                 dropdown_focus: std::array::from_fn(|_| cx.focus_handle()),
                 menu: None,
+                shortcuts: cfg.shortcuts,
+                shortcut_focus: std::array::from_fn(|_| cx.focus_handle()),
+                global_focus: std::array::from_fn(|_| cx.focus_handle()),
+                capturing: None,
+                shortcut_error: None,
             }
         });
         cx.new(|cx| Root::new(view, w, cx))
@@ -315,18 +456,30 @@ impl Customize {
     fn value(&self, i: Field, cx: &App) -> Option<u32> {
         self.inputs[&i].read(cx).value().parse().ok()
     }
+    fn field_details(&self, i: Field) -> (&'static str, &'static str, u32, u32) {
+        let (zh, en, lo, hi) = i.details();
+        // 独立选区不受主窗口最小尺寸限制，保留框选时允许的小尺寸。
+        if matches!(i, Field::Width | Field::Height) {
+            (zh, en, self.min_dimension, hi)
+        } else {
+            (zh, en, lo, hi)
+        }
+    }
     fn invalid(&self, i: Field, cx: &App) -> bool {
         if i == Field::Colors && self.mode.fixed_colors().is_some() {
             return false;
         }
-        let (_, _, lo, hi) = i.details();
+        let (_, _, lo, hi) = self.field_details(i);
         !self.value(i, cx).is_some_and(|n| (lo..=hi).contains(&n))
     }
     fn put(&self, i: Field, n: u32, w: &mut Window, cx: &mut Context<Self>) {
         self.inputs[&i].update(cx, |input, cx| input.set_value(n.to_string(), w, cx));
     }
     fn adjust(&mut self, i: Field, up: bool, w: &mut Window, cx: &mut Context<Self>) {
-        let (_, _, lo, hi) = i.details();
+        if i == Field::Memory {
+            self.auto_limit = false;
+        }
+        let (_, _, lo, hi) = self.field_details(i);
         let n = self.value(i, cx).unwrap_or(0);
         self.put(
             i,
@@ -337,7 +490,16 @@ impl Customize {
         self.inputs[&i].update(cx, |input, cx| input.focus(w, cx));
         cx.notify();
     }
-    fn save(&self, w: &mut Window, cx: &mut Context<Self>) {
+    fn save(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.end_capture();
+        // 在注册正式快捷键前先释放录入时临时占用的截图键。
+        Handle::new(w).print_screen(0, w, cx);
+        if !self.shortcuts.valid() {
+            self.page = Page::Shortcuts;
+            self.focus.focus(w, cx);
+            cx.notify();
+            return;
+        }
         if self.inputs.keys().any(|&i| self.invalid(i, cx)) {
             return;
         }
@@ -363,15 +525,43 @@ impl Customize {
             fps: number(Field::WebpFps),
             lossless: self.lossless,
         };
-        let _ = self.owner.update(cx, |app, cx| {
+        let mp4 = Mp4Settings {
+            preset: self.video_preset,
+            hardware_acceleration: self.hardware_acceleration,
+            bitrate_mbps: number(Field::Mp4Bitrate),
+            scale: number(Field::Mp4Scale),
+            fps: number(Field::Mp4Fps),
+            key_seconds: number(Field::Mp4KeySeconds),
+            audio_kbps: self.audio_kbps,
+        };
+        let result = self.owner.update(cx, |app, cx| {
             let mut cfg = app.cfg.clone();
             cfg.english = self.english;
+            cfg.close_action = self.close_action;
+            cfg.audio = self.audio;
             cfg.fps = fps;
             cfg.limit_mb = limit as usize;
+            cfg.auto_limit = self.auto_limit;
             cfg.gif = gif;
             cfg.webp = webp;
-            app.apply_settings(cfg, width as i32, height as i32, cx);
+            cfg.mp4 = mp4;
+            cfg.shortcuts = self.shortcuts;
+            app.apply_settings(cfg, width as i32, height as i32, cx)
         });
+        if let Ok(Err(binding)) = result {
+            self.page = Page::Shortcuts;
+            self.focus.focus(w, cx);
+            self.shortcut_error = Some(format!(
+                "{}: {}",
+                binding.name(),
+                self.label(
+                    "全局快捷键不可用，请换一个组合或取消勾选「全局」。",
+                    "Unavailable. Choose another shortcut or turn off Global."
+                )
+            ));
+            cx.notify();
+            return;
+        }
         w.remove_window();
     }
 
@@ -380,6 +570,22 @@ impl Customize {
             Dropdown::Palette => MODES.iter().position(|m| m.0 == self.mode).unwrap(),
             Dropdown::Filter => FILTERS.iter().position(|&f| f == self.filter).unwrap(),
             Dropdown::WebpMode => usize::from(self.lossless),
+            Dropdown::VideoPreset => VIDEO_PRESETS
+                .iter()
+                .position(|p| p.0 == self.video_preset)
+                .unwrap(),
+            Dropdown::Mp4Audio => Mp4Settings::AUDIO_RATES
+                .iter()
+                .position(|&rate| rate == self.audio_kbps)
+                .unwrap(),
+            Dropdown::Audio => AUDIO_SOURCES
+                .iter()
+                .position(|&source| source == self.audio)
+                .unwrap(),
+            Dropdown::CloseAction => CLOSE_ACTIONS
+                .iter()
+                .position(|a| a.0 == self.close_action)
+                .unwrap(),
         }
     }
 
@@ -394,6 +600,10 @@ impl Customize {
             Dropdown::Palette => self.mode = MODES[i].0,
             Dropdown::Filter => self.filter = FILTERS[i],
             Dropdown::WebpMode => self.lossless = i == 1,
+            Dropdown::VideoPreset => self.video_preset = VIDEO_PRESETS[i].0,
+            Dropdown::Mp4Audio => self.audio_kbps = Mp4Settings::AUDIO_RATES[i],
+            Dropdown::CloseAction => self.close_action = CLOSE_ACTIONS[i].0,
+            Dropdown::Audio => self.audio = AUDIO_SOURCES[i],
         }
         self.menu = None;
         cx.notify();
@@ -407,6 +617,9 @@ impl Customize {
             .find(|control| match *control {
                 Control::Number(field) => self.active == Some(field),
                 Control::Select(kind) => self.dropdown_focus[kind as usize].is_focused(w),
+                Control::Hardware => self.hardware_focus.is_focused(w),
+                Control::Shortcut(slot) => self.shortcut_focus[slot as usize].is_focused(w),
+                Control::Global(slot) => self.global_focus[slot as usize].is_focused(w),
             })
     }
 
@@ -428,13 +641,28 @@ impl Customize {
         };
         match order[next] {
             Control::Select(kind) => self.dropdown_focus[kind as usize].focus(w, cx),
+            Control::Hardware => self.hardware_focus.focus(w, cx),
             Control::Number(i) => self.inputs[&i].update(cx, |input, cx| input.focus(w, cx)),
+            Control::Shortcut(slot) => self.shortcut_focus[slot as usize].focus(w, cx),
+            Control::Global(slot) => self.global_focus[slot as usize].focus(w, cx),
         }
     }
 
     fn key(&mut self, event: &KeystrokeEvent, w: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
+        if let Some(slot) = self.capturing {
+            self.end_capture();
+            match key {
+                "escape" => self.focus.focus(w, cx),
+                "tab" => self.next_control(mods.shift, w, cx),
+                _ => self.capture_key(slot, &event.keystroke, w, cx),
+            }
+            cx.stop_propagation();
+            w.prevent_default();
+            cx.notify();
+            return;
+        }
         if mods.control || mods.alt || mods.platform || (mods.shift && key != "tab") {
             return;
         }
@@ -450,6 +678,13 @@ impl Customize {
             }
         } else {
             match (key, self.focused(w)) {
+                ("enter" | "space", Some(Control::Shortcut(slot))) => {
+                    self.start_capture(slot, w, cx)
+                }
+                ("enter" | "space", Some(Control::Global(slot))) => self.toggle_global(slot, w, cx),
+                ("enter" | "space", Some(Control::Hardware)) => {
+                    self.hardware_acceleration = !self.hardware_acceleration
+                }
                 ("enter" | "space" | "up" | "down", Some(Control::Select(kind))) => {
                     self.open_menu(kind, w, cx)
                 }
@@ -473,6 +708,7 @@ impl Customize {
     fn page() -> Div {
         div()
             .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
             .justify_start()
@@ -490,6 +726,17 @@ impl Customize {
             .font_weight(FontWeight::MEDIUM)
             .child(icon.draw(16., MUTED))
             .child(title)
+    }
+
+    fn checkbox(checked: bool) -> Div {
+        div()
+            .size(px(16.))
+            .rounded(px(4.))
+            .border_1()
+            .border_color(rgb(if checked { ACCENT } else { 0xa3afbf }))
+            .when(checked, |d| {
+                d.bg(rgb(ACCENT)).child(Icon::Check.draw(14., 0xffffff))
+            })
     }
 
     fn language(&self, cx: &mut Context<Self>) -> Div {
@@ -566,7 +813,7 @@ impl Customize {
         }
         let active = self.active == Some(i);
         let error = self.invalid(i, cx);
-        let (zh, en, lo, hi) = i.details();
+        let (zh, en, lo, hi) = self.field_details(i);
         let preset = PRESETS.contains(&i);
         let dimension = matches!(i, Field::Width | Field::Height);
         let prefix = self.label(zh, en);
@@ -676,7 +923,8 @@ impl Customize {
             .flex_none()
             .h(px(43.))
             .px(px(22.))
-            .gap(px(24.))
+            .justify_start()
+            .gap(px(if self.english { 10. } else { 20. }))
             .border_b_1()
             .border_color(rgb(0xe6eaf0))
             .children(
@@ -684,6 +932,8 @@ impl Customize {
                     (Page::General, self.label("通用", "General")),
                     (Page::Gif, self.label("GIF 导出", "GIF export")),
                     (Page::Webp, self.label("WebP 导出", "WebP export")),
+                    (Page::Mp4, self.label("MP4 导出", "MP4 export")),
+                    (Page::Shortcuts, self.label("快捷键", "Shortcuts")),
                 ]
                 .into_iter()
                 .enumerate()
@@ -692,6 +942,7 @@ impl Customize {
                     div()
                         .id(("tab", i))
                         .flex()
+                        .whitespace_nowrap()
                         .items_center()
                         .px(px(4.))
                         .h_full()
@@ -708,6 +959,7 @@ impl Customize {
                         .on_click(cx.listener(move |s, _, w, cx| {
                             s.focus.focus(w, cx);
                             s.page = page;
+                            s.end_capture();
                             s.menu = None;
                             cx.notify();
                         }))
@@ -724,13 +976,21 @@ impl Customize {
         }
     }
 
-    fn choice_name(&self, kind: Dropdown, index: usize) -> &'static str {
+    fn choice_name(&self, kind: Dropdown, index: usize) -> SharedString {
         match kind {
             Dropdown::Palette => self.label(MODES[index].1, MODES[index].2),
             Dropdown::Filter => self.filter_name(FILTERS[index]),
             Dropdown::WebpMode if index == 0 => self.label("有损压缩", "Lossy"),
             Dropdown::WebpMode => self.label("无损压缩", "Lossless"),
+            Dropdown::VideoPreset => self.label(VIDEO_PRESETS[index].1, VIDEO_PRESETS[index].2),
+            Dropdown::Mp4Audio => match Mp4Settings::AUDIO_RATES[index] {
+                0 => self.label("不导出声音", "No audio"),
+                rate => return format!("{rate} kbps").into(),
+            },
+            Dropdown::CloseAction => self.label(CLOSE_ACTIONS[index].1, CLOSE_ACTIONS[index].2),
+            Dropdown::Audio => AUDIO_SOURCES[index].label(self.english),
         }
+        .into()
     }
 
     fn dropdown(&self, kind: Dropdown, cx: &mut Context<Self>) -> Div {
@@ -853,8 +1113,8 @@ impl Customize {
                 "100% keeps the scaled size. 200% doubles both dimensions. Maximum: 1000%.",
             ),
             Some(Field::Fps) => self.label(
-                "0 表示保留原帧率。降低上限可减少帧数，保持播放时长。",
-                "0 keeps original timing. A lower limit drops frames, keeping duration.",
+                "0 表示不额外限帧。GIF 最多 100 FPS，超出时按时间轴抽帧。",
+                "0 adds no limit. GIF samples at most 100 FPS to preserve timing.",
             ),
             _ if self.mode.fixed_colors().is_some() => self.label(
                 "固定调色板使用 256 色，黑白使用 2 色。选择其他算法可调整颜色上限。",
@@ -970,6 +1230,94 @@ impl Customize {
             .child(Self::hint(hint))
     }
 
+    fn mp4_options(&self, cx: &mut Context<Self>) -> Div {
+        let hint = match self.active {
+            Some(Field::Mp4Bitrate) => self.label(
+                "0 表示自动。可指定 1 – 80 Mbps，码率越高通常越清晰，文件也越大。实际码率随画面变化。",
+                "0 is automatic. Choose 1–80 Mbps. A higher target usually improves detail and increases file size. Actual bitrate varies.",
+            ),
+            Some(Field::Mp4Scale) => self.label(
+                "10% – 100%。导出后长边最多 3840 像素，短边最多 2160 像素。奇数宽高会补成偶数。",
+                "10–100%. Up to 3840 × 2160 in either orientation. Odd dimensions are padded to even numbers.",
+            ),
+            Some(Field::Mp4Fps) => self.label(
+                "0 表示沿用录制帧率。调低上限可减少视频帧数，声音随画面同步。",
+                "0 uses the recording frame rate. Lower limits reduce the frame count and keep audio in sync.",
+            ),
+            Some(Field::Mp4KeySeconds) => self.label(
+                "1 – 10 秒。间隔越短，拖动进度条时越容易快速定位，文件通常也越大。",
+                "1–10 seconds. Shorter intervals can improve seeking and usually increase file size.",
+            ),
+            _ => self.label(
+                "开启硬件加速后优先使用 NVIDIA NVENC。不可用或关闭时使用 CPU。可在「帧统计」中查看实际编码器。",
+                "Hardware acceleration prefers NVIDIA NVENC. If unavailable or disabled, encoding uses the CPU. Profile shows the encoder used.",
+            ),
+        };
+        let select = |label: &'static str, kind, cx: &mut Context<Self>| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(label)
+                .child(self.dropdown(kind, cx))
+        };
+        Self::page()
+            .child(
+                Self::export_row()
+                    .child(select(
+                        self.label("H.264 编码偏好", "H.264 preset"),
+                        Dropdown::VideoPreset,
+                        cx,
+                    ))
+                    .child(self.field(Field::Mp4Bitrate, "Mbps", cx)),
+            )
+            .child(
+                Self::export_row()
+                    .child(self.field(Field::Mp4Scale, "%", cx))
+                    .child(self.field(Field::Mp4Fps, "FPS", cx)),
+            )
+            .child(
+                Self::export_row()
+                    .child(select(
+                        self.label("AAC 音频", "AAC audio"),
+                        Dropdown::Mp4Audio,
+                        cx,
+                    ))
+                    .child(self.field(Field::Mp4KeySeconds, self.label("秒", "s"), cx)),
+            )
+            .child(
+                div().flex().child(
+                    div()
+                        .id("mp4-hardware")
+                        .track_focus(&self.hardware_focus)
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(6.))
+                        .h(px(30.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(transparent_black())
+                        .cursor_pointer()
+                        .hover(|d| d.bg(rgb(0xf3f6fa)))
+                        .focus(|d| d.border_color(rgb(ACCENT)))
+                        .child(Self::checkbox(self.hardware_acceleration))
+                        .child(self.label(
+                            "硬件加速（NVIDIA NVENC）",
+                            "Hardware acceleration (NVIDIA NVENC)",
+                        ))
+                        .on_click(cx.listener(|s, _, w, cx| {
+                            s.hardware_focus.focus(w, cx);
+                            s.hardware_acceleration = !s.hardware_acceleration;
+                            cx.notify();
+                        })),
+                ),
+            )
+            .child(Self::hint(hint))
+    }
+
     fn footer(&self, cx: &mut Context<Self>) -> Div {
         let invalid = Page::ALL
             .into_iter()
@@ -1006,7 +1354,7 @@ impl Customize {
             .border_t_1()
             .border_color(rgb(0xe3e7ee));
         if let Some(i) = invalid {
-            let (zh, en, lo, hi) = i.details();
+            let (zh, en, lo, hi) = self.field_details(i);
             bar = bar.child(
                 div()
                     .flex_1()
@@ -1028,12 +1376,27 @@ impl Customize {
                             let cfg = Settings::default();
                             s.focus.focus(w, cx);
                             match s.page {
-                                Page::General => s.set_language(cfg.english, w, cx),
+                                Page::General => {
+                                    s.set_language(cfg.english, w, cx);
+                                    s.auto_limit = true;
+                                    s.close_action = cfg.close_action;
+                                    s.audio = cfg.audio;
+                                }
                                 Page::Gif => {
                                     s.mode = cfg.gif.mode;
                                     s.filter = cfg.gif.filter;
                                 }
                                 Page::Webp => s.lossless = cfg.webp.lossless,
+                                Page::Mp4 => {
+                                    s.video_preset = cfg.mp4.preset;
+                                    s.hardware_acceleration = cfg.mp4.hardware_acceleration;
+                                    s.audio_kbps = cfg.mp4.audio_kbps;
+                                }
+                                Page::Shortcuts => {
+                                    s.shortcuts = cfg.shortcuts;
+                                    s.end_capture();
+                                    s.shortcut_error = None;
+                                }
                             }
                             for i in s.page.fields() {
                                 s.put(i, i.initial(&cfg, 640, 360), w, cx);
@@ -1068,7 +1431,8 @@ impl Customize {
 
 impl Render for Customize {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        Handle::new(w).shape(&mut self.shape, false);
+        Handle::new(w).shape(&mut self.shape, Layout::Panel);
+        Handle::new(w).print_screen(if self.capturing.is_some() { u8::MAX } else { 0 }, w, cx);
         let row = || div().flex().w_full().gap(px(12.));
         let group = || div().flex().flex_col().gap(px(8.));
         window_frame(0xffffff, 0x50637c)
@@ -1110,8 +1474,37 @@ impl Render for Customize {
             .child(match self.page {
                 Page::Gif => self.gif_options(cx),
                 Page::Webp => self.webp_options(cx),
+                Page::Mp4 => self.mp4_options(cx),
+                Page::Shortcuts => self.shortcut_options(cx),
                 Page::General => Self::page()
+                    .gap(px(12.))
                     .child(self.language(cx))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(Self::heading(
+                                Icon::Window,
+                                self.label("关闭主窗口时", "When closing the main window"),
+                            ))
+                            .child(
+                                div()
+                                    .w(px(186.))
+                                    .child(self.dropdown(Dropdown::CloseAction, cx)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(Self::heading(
+                                Icon::Audio,
+                                self.label("录制声音（仅视频）", "Record audio (video only)"),
+                            ))
+                            .child(div().w(px(186.)).child(self.dropdown(Dropdown::Audio, cx))),
+                    )
                     .child(
                         group()
                             .child(
@@ -1127,7 +1520,7 @@ impl Render for Customize {
                                         div()
                                             .text_size(px(12.))
                                             .text_color(rgb(MUTED))
-                                            .child("1 – 100 FPS"),
+                                            .child(format!("1 – {MAX_FPS} FPS")),
                                     ),
                             )
                             .child(row().children(PRESETS.map(|i| self.number(i, "", cx)))),
@@ -1146,10 +1539,54 @@ impl Render for Customize {
                     )
                     .child(
                         group()
-                            .child(Self::heading(
-                                Icon::Memory,
-                                self.label(Field::Memory.details().0, Field::Memory.details().1),
-                            ))
+                            .child(
+                                Self::heading(
+                                    Icon::Memory,
+                                    self.label(
+                                        Field::Memory.details().0,
+                                        Field::Memory.details().1,
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .id("auto-limit")
+                                        .flex_none()
+                                        .px(px(7.))
+                                        .rounded(px(5.))
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::NORMAL)
+                                        .bg(rgb(if self.auto_limit { 0xe8f5ed } else { 0xeff2f6 }))
+                                        .text_color(rgb(if self.auto_limit {
+                                            0x19704b
+                                        } else {
+                                            MUTED
+                                        }))
+                                        .child(if self.auto_limit {
+                                            format!(
+                                                "{} · 25% · {} GB",
+                                                self.label("自动", "Auto"),
+                                                Settings::automatic_limit_mb() / 1024
+                                            )
+                                        } else {
+                                            self.label("手动 · 恢复自动", "Manual · Use auto")
+                                                .to_owned()
+                                        })
+                                        .when(!self.auto_limit, |d| {
+                                            d.cursor_pointer()
+                                                .hover(|s| s.text_color(rgb(ACCENT)))
+                                                .on_click(cx.listener(|s, _, w, cx| {
+                                                    s.auto_limit = true;
+                                                    s.put(
+                                                        Field::Memory,
+                                                        Settings::automatic_limit_mb() as u32,
+                                                        w,
+                                                        cx,
+                                                    );
+                                                    cx.notify();
+                                                }))
+                                        }),
+                                ),
+                            )
                             .child(row().child(self.number(Field::Memory, "MB", cx))),
                     ),
             })

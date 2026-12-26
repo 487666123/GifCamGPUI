@@ -640,6 +640,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "clipboard-win"
+version = "5.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "052af7878466feccda12ba7a6a67d019d712f296809559b47c12c8cc196d3a9a"
+dependencies = [
+ "error-code",
+]
+
+[[package]]
 name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1085,6 +1094,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "error-code"
+version = "3.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b5343afd4a8365a643ac588dab4cf234a190c7f6c88c9f6dd6ffe00837661b7"
+
+[[package]]
 name = "etagere"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1495,6 +1510,7 @@ version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
+ "clipboard-win",
  "futures",
  "gif",
  "global-hotkey",
@@ -1504,6 +1520,7 @@ dependencies = [
  "ico",
  "image",
  "libwebp-sys",
+ "lz4_flex",
  "mp4",
  "openh264",
  "oxideav-avi",
@@ -1513,10 +1530,15 @@ dependencies = [
  "rayon",
  "resvg",
  "rfd",
+ "rusty_nvenc",
  "serde",
  "serde_json",
  "tempfile",
+ "tiny-skia",
  "windows 0.62.2",
+ "windows-core 0.62.2",
+ "windows-future 0.3.2",
+ "windows-numerics 0.3.1",
  "windows-sys 0.61.2",
  "winresource",
 ]
@@ -1557,6 +1579,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "once_cell",
+ "serde",
  "thiserror 2.0.21",
  "windows-sys 0.59.0",
  "x11rb",
@@ -2870,6 +2893,12 @@ dependencies = [
  "lyon_geom",
  "num-traits",
 ]
+
+[[package]]
+name = "lz4_flex"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
 
 [[package]]
 name = "mac"
@@ -4514,6 +4543,12 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "rusty_nvenc"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a98f4354d89d64eb0892afee32bc06edf1945b6ef1ca0a0e846c3eef457902b8"
 
 [[package]]
 name = "ryu"

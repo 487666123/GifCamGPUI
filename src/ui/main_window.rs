@@ -1,4 +1,4 @@
-use super::window_frame;
+use super::{toolbar, window_frame};
 use crate::{
     ENGLISH, Recorder,
     capture::CaptureMode,
@@ -7,10 +7,16 @@ use crate::{
     native::{self, BUTTON_HEIGHT, GAP, SIDE, TITLE, WindowShape},
     recorder::{Command, Operation},
     settings::DefaultFormat,
-    tr,
+    shortcuts, tr,
 };
 use gpui::{prelude::*, *};
 use std::{sync::atomic::Ordering::Relaxed, time::Instant};
+
+pub(super) const MENU_WIDTH: f32 = 24.;
+
+pub(super) fn auto_copy_label() -> &'static str {
+    tr("自动复制", "Auto-copy")
+}
 
 pub(crate) struct SidebarScroll {
     from: Pixels,
@@ -19,13 +25,74 @@ pub(crate) struct SidebarScroll {
 }
 
 impl Recorder {
+    // 仅完整录制框在停录后切换主按钮；悬浮条始终从菜单选择续录。
+    fn show_resume(&self) -> bool {
+        self.layout() == native::Layout::Frame
+            && self.film.has_recording
+            && !self.operation.recording()
+    }
+
+    pub(super) fn audio_meter(&self, dark: bool) -> Option<Div> {
+        let Operation::Recording(rec) = &self.operation else {
+            return None;
+        };
+        if self.cfg.audio == crate::settings::AudioSource::Off {
+            return None;
+        }
+        let level = rec.displayed_level;
+        Some(
+            div()
+                .flex_none()
+                .w(px(36.))
+                .h(px(5.))
+                .rounded(px(2.5))
+                .bg(rgb(if dark { 0x48586d } else { 0xd1dae6 }))
+                .child(div().h_full().w(relative(level)).rounded(px(2.5)).bg(rgb(
+                    if level > 0.95 {
+                        0xee7846
+                    } else if dark {
+                        0x50d6a0
+                    } else {
+                        0x09895d
+                    },
+                ))),
+        )
+    }
+
+    pub(super) fn stats(&self) -> String {
+        if let Operation::Recording(rec) = &self.operation {
+            format!(
+                "{} {} · {:.1} s",
+                rec.count.load(Relaxed),
+                tr("帧", "frames"),
+                rec.elapsed().as_secs_f32()
+            )
+        } else if let Some(p) = self.operation.export().or_else(|| self.preparing()) {
+            format!(
+                "{} {}%",
+                if self.operation.export().is_some() {
+                    tr("正在导出", "Exporting")
+                } else {
+                    match self.cfg.default_format {
+                        DefaultFormat::Gif => tr("正在生成 GIF", "Preparing GIF"),
+                        DefaultFormat::Webp => tr("正在生成 WebP", "Preparing WebP"),
+                        DefaultFormat::Mp4 => tr("正在生成 MP4", "Preparing MP4"),
+                    }
+                },
+                p.done.load(Relaxed) * 100 / self.film.len().max(1)
+            )
+        } else {
+            self.status.clone()
+        }
+    }
+
     fn window_items(&self) -> Vec<native::MenuEntry<Command>> {
         native::Handle::window_list()
             .into_iter()
             .map(|(target, title)| {
                 (
                     Some(Command::SelectWindow(target)),
-                    title,
+                    target.menu_title(&title),
                     self.mode == CaptureMode::Window(target),
                 )
             })
@@ -36,8 +103,8 @@ impl Recorder {
         let items = self.window_items();
         if items.is_empty() {
             self.hwnd.error(tr(
-                "没有可录制的窗口，请先打开或还原目标窗口。",
-                "Open or restore a window to capture first.",
+                "没有可录制的窗口，请先打开目标窗口。",
+                "Open a window to capture first.",
             ));
             return;
         }
@@ -57,41 +124,67 @@ impl Recorder {
         let mut add = |command: Option<Command>, text: &str, checked: bool| {
             items.push((command, text.to_string(), checked))
         };
+        let menu_formats = self.layout() == native::Layout::Frame
+            || f32::from(w.viewport_size().width) < toolbar::FORMAT_SWITCH_MIN_WIDTH;
         if save {
+            if menu_formats {
+                add(
+                    Some(Command::SetDefaultFormat(DefaultFormat::Gif)),
+                    tr("默认保存为 GIF", "Save as GIF by default"),
+                    false,
+                );
+                add(
+                    Some(Command::SetDefaultFormat(DefaultFormat::Webp)),
+                    tr("默认保存为 WebP", "Save as WebP by default"),
+                    false,
+                );
+                add(
+                    Some(Command::SetDefaultFormat(DefaultFormat::Mp4)),
+                    tr("默认保存为 MP4", "Save as MP4 by default"),
+                    false,
+                );
+                add(None, "", false);
+            }
             add(
-                Some(Command::SetDefaultFormat(DefaultFormat::Gif)),
-                tr("默认保存为 GIF", "Save as GIF by default"),
+                Some(Command::Copy),
+                tr("复制到剪贴板", "Copy to clipboard"),
                 false,
             );
-            add(
-                Some(Command::SetDefaultFormat(DefaultFormat::Webp)),
-                tr("默认保存为 WebP", "Save as WebP by default"),
-                false,
-            );
-            add(None, "", false);
+            if self.layout() == native::Layout::Frame {
+                add(Some(Command::AutoCopy), auto_copy_label(), cfg.auto_copy);
+            }
             add(Some(Command::Profile), tr("帧统计", "Profile"), false);
             add(None, "", false);
-            add(
-                Some(Command::Save(Output::Avi)),
-                tr("导出为 AVI…", "Export to AVI…"),
-                false,
-            );
-            add(
-                Some(Command::Save(Output::Mp4)),
-                tr("导出为 MP4…", "Export to MP4…"),
-                false,
-            );
-            // 单次导出保留另一种格式的入口，不改变默认选项。
-            let (other, label) = match cfg.default_format {
-                DefaultFormat::Gif => (
+            for (format, label) in [
+                (Output::Avi, tr("导出为 AVI…", "Export to AVI…")),
+                (Output::Mp4, tr("导出为 MP4…", "Export to MP4…")),
+                (Output::Gif, tr("导出为 GIF…", "Export to GIF…")),
+                (
                     Output::Webp,
                     tr("导出为 WebP 动图…", "Export animated WebP…"),
                 ),
-                DefaultFormat::Webp => (Output::Gif, tr("导出为 GIF…", "Export to GIF…")),
-            };
-            add(Some(Command::Save(other)), label, false);
+            ] {
+                if format != Output::from(cfg.default_format) {
+                    add(Some(Command::Save(format)), label, false);
+                }
+            }
         } else {
-            add(Some(Command::New), tr("新建\tCtrl+N", "New\tCtrl+N"), false);
+            // 录制停止后，「重新开始」和「新建」共用清空操作，菜单只显示一项。
+            let new_label = if self.show_resume() {
+                tr("重新开始", "Restart")
+            } else {
+                add(
+                    Some(Command::Resume),
+                    &format!("{}\t{}", tr("继续", "Resume"), cfg.shortcuts.resume.name()),
+                    false,
+                );
+                tr("新建", "New")
+            };
+            add(
+                Some(Command::New),
+                &format!("{new_label}\t{}", cfg.shortcuts.new_recording.name()),
+                false,
+            );
             add(
                 Some(Command::Open),
                 tr("打开…\tCtrl+O", "Open…\tCtrl+O"),
@@ -102,13 +195,17 @@ impl Recorder {
                 add(
                     Some(Command::Rate(i)),
                     &format!("{} FPS\tF{}", cfg.fps[i], i + 1),
-                    cfg.rate == i,
+                    cfg.custom_fps.is_none() && cfg.rate == i,
                 );
             }
             add(None, "", false);
             add(
                 Some(Command::Select),
-                tr("框选区域\tCtrl+D", "Draw Selection\tCtrl+D"),
+                &format!(
+                    "{}\t{}",
+                    tr("框选区域", "Select region"),
+                    cfg.shortcuts.select.name()
+                ),
                 false,
             );
             add(
@@ -135,8 +232,12 @@ impl Recorder {
             );
             add(
                 Some(Command::Hotkey),
-                tr("全局录制快捷键\tCtrl+R", "Global record shortcut\tCtrl+R"),
-                cfg.hotkey,
+                &format!(
+                    "{}\t{}",
+                    tr("全局录制快捷键", "Global record shortcut"),
+                    cfg.shortcuts.record.name()
+                ),
+                cfg.shortcuts.record.global,
             );
             add(
                 Some(Command::Remember),
@@ -157,16 +258,23 @@ impl Recorder {
                     false,
                 );
             }
+            add(None, "", false);
+            add(
+                Some(Command::Exit),
+                tr("退出程序", "Exit application"),
+                false,
+            );
         }
-        let radio = Some(if save {
-            Command::SetDefaultFormat(cfg.default_format)
+        let radio = if save {
+            menu_formats.then_some(Command::SetDefaultFormat(cfg.default_format))
         } else {
             match self.mode {
-                CaptureMode::Region => Command::Select,
-                CaptureMode::FullScreen => Command::FullScreen,
-                CaptureMode::Window(_) => Command::PickWindow,
+                CaptureMode::Unselected => None,
+                CaptureMode::Region => Some(Command::Select),
+                CaptureMode::FullScreen => Some(Command::FullScreen),
+                CaptureMode::Window(_) => Some(Command::PickWindow),
             }
-        });
+        };
         let submenu = (!save).then(|| native::Submenu {
             parent: Command::PickWindow,
             items: self.window_items(),
@@ -186,15 +294,15 @@ impl Recorder {
         let hwnd = self.hwnd;
         // 原生菜单对齐滚动后按钮的可见下沿。
         self.scroll = None;
-        let anchor = if self.mode == CaptureMode::Region {
+        let anchor = if self.layout() == native::Layout::Frame {
             let Some(button) = self.sidebar.bounds_for_item(usize::from(save)) else {
                 return;
             };
             let viewport = self.sidebar.bounds();
             let bottom = (button.bottom() + self.sidebar.offset().y).min(viewport.bottom());
-            Some(f32::from(bottom - viewport.top()))
+            native::MenuAnchor::Sidebar(f32::from(bottom - viewport.top()))
         } else {
-            None
+            native::MenuAnchor::Arrow(self.menu_arrows.get()[usize::from(save)])
         };
         self.operation = Operation::Menu;
         cx.notify();
@@ -212,7 +320,7 @@ impl Recorder {
         .detach();
     }
 
-    fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         if e.is_held {
             return;
         }
@@ -221,29 +329,60 @@ impl Recorder {
         if k == "escape" {
             if let Some(p) = self.operation.export() {
                 p.cancel.store(true, Relaxed);
-            } else if let Operation::Recording(rec) = &mut self.operation {
-                rec.stop();
+            } else if self.operation.recording() {
+                self.stop_recording(cx);
+            } else if (self.mode == CaptureMode::Unselected
+                || (self.mode == CaptureMode::Region && self.cfg.border_only))
+                && self.operation.idle()
+            {
+                self.hide_to_tray(false, cx);
             } else if let Some(progress) = self.preparing() {
                 progress.cancel.store(true, Relaxed);
             }
+            cx.stop_propagation();
             return;
         }
-        if k == "space" || (mods.control && k == "r" && !self.cfg.hotkey) {
-            self.toggle(w, cx);
+        let keys = self.cfg.shortcuts;
+        let pressed = shortcuts::from_stroke(&e.keystroke);
+        if !keys.visibility.global && pressed == Some(keys.visibility.key) {
+            self.toggle_visibility(cx);
+            cx.stop_propagation();
+            return;
+        }
+        let resume = !keys.resume.global && pressed == Some(keys.resume.key);
+        if resume
+            || (k == "space" && !mods.modified())
+            || (!keys.record.global && pressed == Some(keys.record.key))
+        {
+            self.record_shortcut(resume, w, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if let Some((_, command)) = keys
+            .commands()
+            .into_iter()
+            .find(|(binding, _)| !binding.global && pressed == Some(binding.key))
+        {
+            self.action(command, false, w, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if mods.shift && pressed.is_some() && pressed == keys.disk_new_key() {
+            self.action(Command::New, true, w, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if mods.alt || mods.platform || mods.shift {
             return;
         }
         let command = if mods.control {
             match k {
-                "n" => Command::New,
                 "o" => Command::Open,
-                "d" => Command::Select,
                 "f" if self.mode == CaptureMode::FullScreen => Command::RestoreRegion,
                 "f" => Command::FullScreen,
                 "w" => Command::PickWindow,
                 "c" => Command::Cursor,
                 "u" => Command::Settings,
-                "s" => Command::SaveDefault,
-                "p" => Command::Preview,
                 _ => return,
             }
         } else {
@@ -254,7 +393,7 @@ impl Recorder {
                 _ => return,
             }
         };
-        self.action(command, mods.shift, w, cx);
+        self.action(command, false, w, cx);
     }
 
     fn scroll_sidebar(&mut self, event: &ScrollEvent, w: &mut Window, cx: &mut Context<Self>) {
@@ -325,33 +464,36 @@ impl Recorder {
                     .on_click(cx.listener(move |s, _, w, cx| s.action(command, false, w, cx)))
             })
     }
-    fn split(&self, save: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn split_button(
+        &self,
+        save: bool,
+        floating: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let recording = self.operation.recording();
+        let stopping = self.operation.stopping();
+        let resume = !save && self.show_resume();
         let exporting = self.operation.export().is_some();
         let disabled = if save {
             self.film.is_empty() || !(self.operation.idle() || exporting)
         } else {
-            !(self.operation.idle() || recording)
+            stopping || !(self.operation.idle() || recording)
         };
-        let text = if save {
-            if exporting {
-                tr("取消", "Cancel")
-            } else {
-                tr("保存", "Save")
-            }
-        } else if recording {
-            tr("停止", "Stop")
-        } else {
-            tr("录制", "Rec")
-        };
-        let icon = match (save, recording, exporting) {
-            (false, true, _) => Icon::Stop,
-            (false, _, _) => Icon::Record,
-            (true, _, true) => Icon::Cancel,
-            _ => Icon::Save,
+        let (icon, text) = match save {
+            false if stopping => (Icon::Stop, tr("停止中", "Ending")),
+            false if recording => (Icon::Stop, tr("停止", "Stop")),
+            false if resume => (Icon::Play, tr("继续", "Resume")),
+            false => (Icon::Record, tr("录制", "Rec")),
+            true if exporting => (Icon::Cancel, tr("取消", "Cancel")),
+            true => (Icon::Save, tr("保存", "Save")),
         };
         let accent = !save || exporting;
+        let bright = floating && accent && !disabled;
+        let inner_radius = px(if floating { toolbar::ACTION_RADIUS } else { 4. });
         let item = |id: &'static str, off: bool| {
+            if floating {
+                return toolbar::action_item(id, off);
+            }
             div()
                 .id(id)
                 .h_full()
@@ -364,8 +506,15 @@ impl Recorder {
                         .cursor_pointer()
                 })
         };
-        sidebar_button(disabled)
-            .when(!save && recording, |d| {
+        let button = if floating {
+            toolbar::action_button(toolbar::ACTION_WIDTH + MENU_WIDTH, disabled).when(bright, |d| {
+                d.bg(rgb(if recording { 0xc52447 } else { 0xe43155 }))
+            })
+        } else {
+            sidebar_button(disabled)
+        };
+        button
+            .when(!floating && !save && recording, |d| {
                 d.border_color(rgb(0xeb4362)).bg(rgb(0xffe6eb))
             })
             .id(if save { "save-split" } else { "record-split" })
@@ -375,34 +524,62 @@ impl Recorder {
                 }
             }))
             .child(
-                item(if save { "save" } else { "record" }, disabled)
-                    .flex_1()
-                    .child(sidebar_content(icon, disabled, accent).child(text))
-                    .on_click(cx.listener(move |s, _, w, cx| {
-                        if disabled {
-                            return;
-                        }
-                        if !save {
-                            s.toggle(w, cx);
-                        } else if let Some(p) = s.operation.export() {
-                            p.cancel.store(true, Relaxed);
-                        } else {
-                            s.action(Command::SaveDefault, false, w, cx);
-                        }
-                    })),
+                item(
+                    if save {
+                        "save"
+                    } else if recording {
+                        "stop"
+                    } else {
+                        "record"
+                    },
+                    disabled,
+                )
+                .flex_1()
+                .rounded_l(inner_radius)
+                .when(floating, |d| {
+                    toolbar::action_content(d, icon, text, disabled)
+                })
+                .when(!floating, |d| {
+                    d.child(
+                        sidebar_content(icon, disabled, accent)
+                            .when(resume && self.cfg.english, |d| d.pl(px(4.)).gap(px(3.)))
+                            .child(text),
+                    )
+                })
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    if disabled {
+                        return;
+                    }
+                    if !save && recording {
+                        s.stop_recording(cx);
+                    } else if !save {
+                        s.record_shortcut(resume, w, cx);
+                    } else if let Some(p) = s.operation.export() {
+                        p.cancel.store(true, Relaxed);
+                    } else {
+                        s.action(Command::SaveDefault, false, w, cx);
+                    }
+                })),
             )
             .child(
                 item(
                     if save { "save-menu" } else { "rec-menu" },
                     !self.operation.idle(),
                 )
-                .w(px(24.))
+                .w(px(MENU_WIDTH))
                 .flex_none()
+                .rounded_r(inner_radius)
                 .border_l_1()
-                .border_color(rgb(0xcbd2dc))
+                .border_color(if floating {
+                    rgba(0xffffff30)
+                } else {
+                    rgb(0xcbd2dc)
+                })
                 .child(Icon::Chevron.draw(
                     14.,
-                    if !self.operation.idle() {
+                    if floating && self.operation.idle() {
+                        0xffffff
+                    } else if !self.operation.idle() {
                         0xaab2bd
                     } else {
                         0x27374d
@@ -476,84 +653,45 @@ fn capture_frame(shape: Option<WindowShape>, color: u32) -> impl IntoElement {
 
 impl Render for Recorder {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let region = self.mode == CaptureMode::Region;
-        if region {
-            self.animate_sidebar(window);
+        self.main_hwnd
+            .print_screen(self.cfg.shortcuts.local_print_screen(), window, cx);
+        if self.layout() == native::Layout::Frame {
+            self.main_hwnd.shape(&mut self.shape, native::Layout::Frame);
         }
-        self.hwnd.shape(&mut self.shape, region);
-        let (a, target) = match self.mode {
-            CaptureMode::Region => (self.hwnd.area(), String::new()),
-            CaptureMode::FullScreen => (self.hwnd.screen(), tr("全屏", "Full screen").to_string()),
-            CaptureMode::Window(target) if target.available() => (
-                target.bounds(),
-                format!("{} · {}", tr("窗口", "Window"), target.title()),
-            ),
-            CaptureMode::Window(_) => (
-                native::Area::default(),
-                tr(
-                    "窗口已关闭或最小化，请还原或重新选择",
-                    "Restore or reselect the window",
-                )
-                .to_string(),
-            ),
-        };
         let recording = self.operation.recording();
-        let stats = if let Operation::Recording(rec) = &self.operation {
-            format!(
-                "{} {} · {:.1} s",
-                rec.count.load(Relaxed),
-                tr("帧", "frames"),
-                rec.started.elapsed().as_secs_f32()
-            )
-        } else if let Some(p) = self.operation.export().or_else(|| self.preparing()) {
-            format!(
-                "{} {}%",
-                if self.operation.export().is_some() {
-                    tr("正在导出", "Exporting")
-                } else {
-                    match self.cfg.default_format {
-                        DefaultFormat::Gif => tr("正在生成 GIF", "Preparing GIF"),
-                        DefaultFormat::Webp => tr("正在生成 WebP", "Preparing WebP"),
-                    }
-                },
-                p.done.load(Relaxed) * 100 / self.film.len().max(1)
-            )
-        } else {
-            self.status.clone()
-        };
-        let details = format!(
-            "{} × {}   ·   {} FPS{}",
-            a.w,
-            a.h,
-            self.cfg.fps[self.cfg.rate],
-            if self.cfg.cursor {
-                tr("  ·  鼠标", "  ·  Cursor")
-            } else {
-                ""
-            }
-        );
-        let label = if region {
-            format!("{details}     {stats}")
-        } else {
-            stats
-        };
-        let maximize = if window.is_maximized() {
-            Icon::Restore
-        } else {
-            Icon::Maximize
-        };
         let rim = if recording { 0xe32952 } else { 0x50637c };
-        window_frame(0xf1f4f8, rim)
-            .text_color(rgb(0x171b23))
-            .font_family("Microsoft YaHei UI")
-            .text_size(px(14.))
+        let root = window_frame(0xf1f4f8, rim)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .on_drop(cx.listener(|s, paths: &ExternalPaths, w, cx| {
                 if let Some(p) = paths.0.first() {
                     s.open(Some(p.clone()), w, cx);
                 }
-            }))
+            }));
+        self.animate_sidebar(window);
+        let a = self.region_area();
+        let stats = self.stats();
+        let details = format!(
+            "{} × {}   ·   {} FPS{}",
+            a.w,
+            a.h,
+            self.cfg.capture_fps(),
+            if self.cfg.cursor {
+                tr("  ·  鼠标", "  ·  Cursor")
+            } else {
+                ""
+            }
+        );
+        let audio = self.cfg.audio.label(self.cfg.english);
+        let label = format!("{details}  ·  {audio}     {stats}");
+        let maximize = if window.is_maximized() {
+            Icon::Restore
+        } else {
+            Icon::Maximize
+        };
+        root.text_color(rgb(0x171b23))
+            .font_family("Microsoft YaHei UI")
+            .text_size(px(14.))
             .child(
                 div()
                     .w_full()
@@ -593,6 +731,7 @@ impl Render for Recorder {
                                     .text_color(rgb(0x505865))
                                     .child(label),
                             )
+                            .when_some(self.audio_meter(false), |bar, meter| bar.child(meter))
                             .when_some(self.output_size_label(), |bar, text| {
                                 bar.child(
                                     div()
@@ -609,123 +748,73 @@ impl Render for Recorder {
                         window_control("min", Icon::Minimize)
                             .on_click(|_, w, _| w.minimize_window()),
                     )
-                    .when(region, |bar| {
-                        bar.child(
-                            window_control("max", maximize).on_click(|_, w, _| w.zoom_window()),
-                        )
-                    })
-                    .child(window_control("close", Icon::Close).on_click(cx.listener(
-                        |s, _, w, cx| {
-                            if s.can_close(w, cx) {
-                                w.remove_window()
-                            }
-                        },
-                    ))),
+                    .child(window_control("max", maximize).on_click(|_, w, _| w.zoom_window()))
+                    .child(
+                        window_control("close", Icon::Close)
+                            .on_click(cx.listener(|s, _, w, cx| s.request_close(w, cx))),
+                    ),
             )
-            .when(!region, |root| {
-                let slot = || div().flex_1().min_w_0();
-                root.child(
+            .child(
+                div().flex_1().min_h_0().flex().justify_end().child(
                     div()
-                        .flex_1()
+                        .id("sidebar")
+                        .w(px(SIDE - 1.))
+                        .h_full()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .track_scroll(&self.sidebar)
+                        .on_scroll(cx.listener(Self::scroll_sidebar))
+                        .on_mouse_down(MouseButton::Left, cx.listener(|s, _, _, _| s.scroll = None))
+                        .pl(px(8.))
+                        .pr(px(GAP))
+                        .py(px(GAP))
+                        .gap(px(GAP))
                         .flex()
-                        .items_center()
-                        .px(px(10.))
-                        .gap(px(10.))
-                        .text_size(px(12.))
-                        .child(div().flex_1().min_w_0().truncate().child(target))
-                        .when(a.w > 0, |row| {
-                            row.child(div().flex_none().text_color(rgb(0x505865)).child(details))
-                        })
+                        .flex_col()
+                        .justify_start()
+                        .child(self.split_button(false, false, cx))
+                        .child(self.split_button(true, false, cx))
                         .child(
                             div()
-                                .id("restore-region")
-                                .flex_none()
-                                .text_color(rgb(0x315a87))
-                                .child(tr("返回区域", "Back to region"))
-                                .when(self.operation.idle(), |d| {
-                                    d.cursor_pointer()
-                                        .hover(|s| s.text_color(rgb(0xd72550)))
-                                        .on_click(cx.listener(|s, _, w, cx| {
-                                            s.action(Command::RestoreRegion, false, w, cx)
-                                        }))
-                                })
-                                .when(!self.operation.idle(), |d| d.text_color(rgb(0x929ca9))),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(GAP))
-                        .px(px(8.))
-                        .pb(px(9.))
-                        .child(slot().child(self.split(false, cx)))
-                        .child(slot().child(self.split(true, cx)))
-                        .child(slot().child(self.action_button(
-                            "preview",
-                            Icon::Preview,
-                            tr("预览", "Preview"),
-                            Command::Preview,
-                            cx,
-                        )))
-                        .child(slot().child(self.action_button(
-                            "settings",
-                            Icon::Settings,
-                            tr("设置", "Settings"),
-                            Command::Settings,
-                            cx,
-                        ))),
-                )
-            })
-            .when(region, |root| {
-                root.child(
-                    div().flex_1().min_h_0().flex().justify_end().child(
-                        div()
-                            .id("sidebar")
-                            .w(px(SIDE - 1.))
-                            .h_full()
-                            .min_h_0()
-                            .overflow_hidden()
-                            .track_scroll(&self.sidebar)
-                            .on_scroll(cx.listener(Self::scroll_sidebar))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|s, _, _, _| s.scroll = None),
-                            )
-                            .pl(px(8.))
-                            .pr(px(GAP))
-                            .py(px(GAP))
-                            .gap(px(GAP))
-                            .flex()
-                            .flex_col()
-                            .justify_start()
-                            .child(self.split(false, cx))
-                            .child(self.split(true, cx))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_h(px(BUTTON_HEIGHT * 2. + GAP))
-                                    .flex()
-                                    .flex_col()
-                                    .justify_end()
-                                    .gap(px(GAP))
-                                    .child(self.action_button(
-                                        "preview",
-                                        Icon::Preview,
-                                        tr("预览", "Preview"),
-                                        Command::Preview,
+                                .flex_grow(1.)
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_col()
+                                .justify_end()
+                                .gap(px(GAP))
+                                .when(self.show_resume(), |d| {
+                                    d.child(self.action_button(
+                                        "restart",
+                                        Icon::Reset,
+                                        tr("重新开始", "Restart"),
+                                        Command::New,
                                         cx,
                                     ))
-                                    .child(self.action_button(
-                                        "settings",
-                                        Icon::Settings,
-                                        tr("设置", "Settings"),
-                                        Command::Settings,
-                                        cx,
-                                    )),
-                            ),
-                    ),
-                )
-                .child(capture_frame(self.shape, rim))
-            })
+                                })
+                                .child(self.action_button(
+                                    "border-only",
+                                    Icon::BorderOnly,
+                                    tr("仅边框", "Outline"),
+                                    Command::BorderOnly,
+                                    cx,
+                                ))
+                                .child(self.action_button(
+                                    "preview",
+                                    Icon::Preview,
+                                    tr("预览", "Preview"),
+                                    Command::Preview,
+                                    cx,
+                                ))
+                                .child(self.action_button(
+                                    "settings",
+                                    Icon::Settings,
+                                    tr("设置", "Settings"),
+                                    Command::Settings,
+                                    cx,
+                                )),
+                        ),
+                ),
+            )
+            .child(capture_frame(self.shape, rim))
     }
 }

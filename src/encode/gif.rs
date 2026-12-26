@@ -1,6 +1,6 @@
 use super::{Progress, Report, Stat};
 use crate::{
-    frames::{Shot, dimensions},
+    frames::{FrameReader, Shot, dimensions},
     settings::{DefaultFormat, Mode, Settings},
 };
 use ::gif::{Encoder, Repeat};
@@ -64,7 +64,12 @@ impl Options {
         // 缩小需要浮点缓冲；放大后还要为索引、变化区域和压缩数据留出空间。
         let source = self.source.0 as usize * self.source.1 as usize;
         let output = self.size.0 as usize * self.size.1 as usize;
-        let per_pixel = if self.source == self.scaled { base } else { 28 };
+        // 并行工作区还需容纳无损解码后的画面和变化块。
+        let per_pixel = if self.source == self.scaled {
+            base + 6
+        } else {
+            34
+        };
         (source * per_pixel).max(output * base)
     }
 }
@@ -137,18 +142,8 @@ impl FrameCache {
 fn windows_palette(rgb: &[Srgb<u8>], limit: usize) -> Result<quantette::PaletteBuf<Srgb<u8>>> {
     use quantette::deps::palette::cast::AsComponents;
     use windows::Win32::{Graphics::Imaging::*, System::Com::*};
-    struct Com;
-    impl Drop for Com {
-        fn drop(&mut self) {
-            unsafe {
-                CoUninitialize();
-            }
-        }
-    }
-    // 使用系统 WIC 的优化调色板，COM 初始化与释放必须在同一工作线程。
+    let _com = crate::native::Com::init()?;
     unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-        let _com = Com;
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         let w = rgb.len().min(4096) as u32;
@@ -253,8 +248,8 @@ fn quantize(rgb: &[Srgb<u8>], opt: Options, trans: bool) -> Result<(Vec<u8>, Vec
     ))
 }
 
-fn index_frame(shot: &Shot, opt: Options) -> Result<Indexed> {
-    let source = shot.canvas(opt.source)?;
+fn index_frame(reader: &mut FrameReader, shot: &Shot, opt: Options) -> Result<Indexed> {
+    let source = reader.canvas(shot, opt.source)?;
     let (w, h) = opt.scaled;
     let resized;
     let img = if let Some(filter) = opt.filter
@@ -267,13 +262,13 @@ fn index_frame(shot: &Shot, opt: Options) -> Result<Indexed> {
     };
     // 在完整画面上调色，透明索引只用于源图像的透明像素。
     let pixels = img.as_chunks::<4>().0;
-    let mut rgb = Vec::with_capacity(pixels.len());
-    rgb.extend(
-        pixels
-            .iter()
-            .filter(|p| p[3] >= 128)
-            .map(|p| Srgb::new(p[2], p[1], p[0])),
-    );
+    // 屏幕录制帧已知完全不透明，直接转换通道，避免逐像素筛选。
+    let color = |p: &[u8; 4]| Srgb::new(p[2], p[1], p[0]);
+    let rgb: Vec<_> = if shot.alpha {
+        pixels.iter().filter(|p| p[3] >= 128).map(color).collect()
+    } else {
+        pixels.iter().map(color).collect()
+    };
     let trans = rgb.len() != pixels.len();
     let (mut pal, indices) = quantize(&rgb, opt, trans)?;
     let buffer = if trans {
@@ -330,10 +325,10 @@ impl PreEncoder {
         if cfg.disk || cfg.default_format != DefaultFormat::Gif {
             return;
         }
-        let fps = cfg.gif.fps;
+        let fps = cfg.gif.effective_fps();
         let start = self.elapsed;
         self.elapsed += shot.ms;
-        if fps > 0 && tick(start, fps) == tick(self.elapsed, fps) {
+        if tick(start, fps) == tick(self.elapsed, fps) {
             return;
         }
         let index = film.len() - 1;
@@ -359,7 +354,7 @@ impl PreEncoder {
         let shot = shot.clone();
         let cache = self.cache.clone();
         rayon::spawn_fifo(move || {
-            if let Ok(image) = index_frame(&shot, options) {
+            if let Ok(image) = index_frame(&mut FrameReader::default(), &shot, options) {
                 let mut lzw = gif_frames::lzw(&image.pixels);
                 lzw.shrink_to_fit();
                 cache.insert(
@@ -378,7 +373,7 @@ impl PreEncoder {
 
 // 以时间轴为准抽帧，静止段不展开成重复帧，末帧延时补齐原片总时长。
 fn timeline(film: &[Shot], fps: u32) -> Vec<(usize, u64)> {
-    if fps == 0 || film.iter().all(|s| s.ms >= 1000 / fps as u64) {
+    if film.iter().all(|s| s.ms >= 1000 / fps as u64) {
         return film.iter().enumerate().map(|(i, s)| (i, s.ms)).collect();
     }
     let mut selected = Vec::with_capacity(film.len());
@@ -432,9 +427,12 @@ pub(super) fn write(
     let source = dimensions(film);
     let options = Options::new(cfg, source, film.iter().any(|s| s.alpha))?;
     let frames = cache.snapshot(options);
-    let prepare = |i: usize| Prepared::new(&film[i], options, frames.get(&i).map(Arc::as_ref));
+    let prepare = |reader: &mut FrameReader, i: usize| {
+        Prepared::new(reader, &film[i], options, frames.get(&i).map(Arc::as_ref))
+    };
     let (w, h) = options.size;
-    let plan = timeline(film, cfg.gif.fps);
+    // GIF 延时按百分之一秒计，高帧率录制必须先抽帧，避免逐帧取整拖慢播放。
+    let plan = timeline(film, cfg.gif.effective_fps());
     report.selected = plan.len();
     let batch =
         (256 * 1024 * 1024 / options.working_bytes(14)).clamp(1, rayon::current_num_threads() * 2);
@@ -448,7 +446,7 @@ pub(super) fn write(
             .par_chunks(stride)
             .map(|chunk| {
                 progress.check()?;
-                prepare(chunk[0].0)
+                prepare(&mut FrameReader::default(), chunk[0].0)
             })
             .collect::<Result<Vec<_>>>()?;
         SharedPalette::choose(&samples, options.colors)
@@ -480,17 +478,20 @@ pub(super) fn write(
     };
     let mut previous: Option<Arc<Indexed>> = None;
     let mut pending = None;
+    // 每个并行任务连续处理一组帧，复用上一个画面和解压缓冲区。
+    let group = batch.div_ceil(rayon::current_num_threads());
     for (n, chunk) in plan.chunks(batch).enumerate() {
         let images = chunk
             .par_iter()
             .enumerate()
-            .map(|(j, &(i, _))| {
+            .with_min_len(group)
+            .map_init(FrameReader::default, |reader, (j, &(i, _))| {
                 progress.check()?;
                 let pos = n * batch + j;
                 if !samples.is_empty() && pos.is_multiple_of(stride) {
                     return Ok(samples[pos / stride].clone());
                 }
-                prepare(i)
+                prepare(reader, i)
             })
             .collect::<Result<Vec<_>>>()?;
         report.cached += images.iter().filter(|p| p.cached.is_some()).count();

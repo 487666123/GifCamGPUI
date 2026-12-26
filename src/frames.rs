@@ -1,29 +1,40 @@
+mod cache;
+pub use cache::{FrameReader, FrameWriter};
+
 use crate::settings::Settings;
-use anyhow::{Context, Result, ensure};
-use image::{AnimationDecoder, ImageBuffer, ImageDecoder, RgbaImage, codecs::gif::GifDecoder};
-use std::{
-    fs,
-    io::{BufReader, Write},
-    path::Path,
-    sync::Arc,
-};
+use anyhow::{Result, ensure};
+use image::{AnimationDecoder, ImageDecoder, RgbaImage, codecs::gif::GifDecoder};
+use std::{fs, io::BufReader, path::Path, sync::Arc};
 // 内部统一为 BGRA；预览和 GDI 直接复用，导出调色时再取 RGB 分量。
 #[derive(Clone)]
-enum Storage {
-    Memory(Arc<RgbaImage>),
-    Disk(Arc<tempfile::TempPath>),
-}
-
-#[derive(Clone)]
 pub struct Shot {
-    data: Storage,
+    packet: Arc<cache::Packet>,
     pub w: u32,
     pub h: u32,
     pub ms: u64,
     pub alpha: bool,
 }
 
-pub type Film = Vec<Shot>;
+#[derive(Clone, Default)]
+pub struct Film {
+    pub shots: Vec<Shot>,
+    pub audio: Vec<crate::audio::Clip>,
+    // 单独导入 GIF 时为否，实际录入画面后才显示侧栏的继续按钮。
+    pub has_recording: bool,
+}
+
+impl std::ops::Deref for Film {
+    type Target = [Shot];
+    fn deref(&self) -> &[Shot] {
+        &self.shots
+    }
+}
+
+impl Film {
+    pub fn duration_ms(&self) -> u64 {
+        self.iter().map(|s| s.ms).sum()
+    }
+}
 
 pub fn dimensions(film: &[Shot]) -> (u32, u32) {
     film.iter()
@@ -31,60 +42,12 @@ pub fn dimensions(film: &[Shot]) -> (u32, u32) {
 }
 
 pub fn memory(film: &[Shot]) -> usize {
-    film.iter()
-        .map(|s| match s.data {
-            Storage::Memory(_) => s.w as usize * s.h as usize * 4,
-            _ => 0,
-        })
-        .sum()
+    film.iter().map(Shot::memory).sum()
 }
 
 pub fn swap_rb(image: &mut RgbaImage) {
     for p in image.as_chunks_mut::<4>().0 {
         p.swap(0, 2);
-    }
-}
-
-impl Shot {
-    pub fn new(image: Arc<RgbaImage>, ms: u64, disk: bool, alpha: bool) -> Result<Self> {
-        let (w, h) = image.dimensions();
-        ensure!(
-            w > 0 && h > 0 && w <= 65535 && h <= 65535,
-            "{}",
-            crate::tr("尺寸超出 GIF 限制", "Dimensions exceed GIF limits")
-        );
-        let data = if disk {
-            let mut f = tempfile::Builder::new().prefix("GifCamGPUI-").tempfile()?;
-            f.write_all(image.as_raw())?;
-            Storage::Disk(Arc::new(f.into_temp_path()))
-        } else {
-            Storage::Memory(image)
-        };
-        Ok(Self {
-            data,
-            w,
-            h,
-            ms,
-            alpha,
-        })
-    }
-    pub fn pixels(&self) -> Result<Arc<RgbaImage>> {
-        match &self.data {
-            Storage::Memory(img) => Ok(img.clone()),
-            Storage::Disk(p) => Ok(Arc::new(
-                ImageBuffer::from_raw(self.w, self.h, fs::read(&**p)?)
-                    .context(crate::tr("帧缓存损坏", "Corrupt frame cache"))?,
-            )),
-        }
-    }
-    pub fn canvas(&self, size: (u32, u32)) -> Result<Arc<RgbaImage>> {
-        let img = self.pixels()?;
-        if img.dimensions() == size {
-            return Ok(img);
-        }
-        let mut out = RgbaImage::from_pixel(size.0, size.1, image::Rgba([0, 0, 0, 255]));
-        image::imageops::replace(&mut out, &*img, 0, 0);
-        Ok(Arc::new(out))
     }
 }
 
@@ -101,13 +64,23 @@ pub fn open(path: &Path, cfg: &Settings) -> Result<Film> {
         "{}",
         crate::tr("单帧超过内存限制", "One frame exceeds the memory limit")
     );
-    let mut film = vec![];
+    let mut writer = FrameWriter::new(cfg.disk, None)?;
+    let mut film: Vec<Shot> = Vec::new();
     let mut bytes = 0;
     for frame in decoder.into_frames() {
         let frame = frame?;
         let (n, d) = frame.delay().numer_denom_ms();
         let mut img = frame.into_buffer();
-        bytes += img.len();
+        swap_rb(&mut img);
+        let alpha = img.as_chunks::<4>().0.iter().any(|p| p[3] < 128);
+        let ms = (n as u64 / d as u64).max(10);
+        let Some(shot) = writer.store(img.dimensions(), &img, ms, alpha)? else {
+            if let Some(last) = film.last_mut() {
+                last.ms += ms;
+            }
+            continue;
+        };
+        bytes += shot.memory();
         ensure!(
             cfg.disk || bytes <= cfg.limit_mb * 1048576,
             "{}",
@@ -116,19 +89,15 @@ pub fn open(path: &Path, cfg: &Settings) -> Result<Film> {
                 "Memory limit reached. Switch to disk storage."
             )
         );
-        swap_rb(&mut img);
-        let alpha = img.as_chunks::<4>().0.iter().any(|p| p[3] < 128);
-        film.push(Shot::new(
-            Arc::new(img),
-            (n as u64 / d as u64).max(10),
-            cfg.disk,
-            alpha,
-        )?);
+        film.push(shot);
     }
     ensure!(
         !film.is_empty(),
         "{}",
         crate::tr("GIF 没有可用帧", "GIF contains no frames")
     );
-    Ok(film)
+    Ok(Film {
+        shots: film,
+        ..Default::default()
+    })
 }

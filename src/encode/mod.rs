@@ -1,9 +1,10 @@
+mod aac;
 mod gif;
 mod video;
 mod webp;
 
 use crate::{
-    frames::{Shot, dimensions},
+    frames::{Film, Shot, dimensions},
     settings::{DefaultFormat, Settings},
 };
 use anyhow::{Context, Result, ensure};
@@ -32,6 +33,7 @@ impl From<DefaultFormat> for Output {
         match format {
             DefaultFormat::Gif => Self::Gif,
             DefaultFormat::Webp => Self::Webp,
+            DefaultFormat::Mp4 => Self::Mp4,
         }
     }
 }
@@ -67,6 +69,7 @@ pub struct Stat {
 #[derive(Default)]
 pub struct Report {
     pub format: Output,
+    pub encoder: Option<&'static str>,
     pub selected: usize,
     pub bytes: u64,
     pub cached: usize,
@@ -90,7 +93,7 @@ impl Progress {
     }
 }
 
-// 预览和保存共用最终文件，最后一个使用者释放时自动清理。
+// 预览、保存和剪贴板共用最终文件，最后一个使用者释放时自动清理。
 pub struct EncodedFile {
     pub path: tempfile::TempPath,
     pub report: Arc<Report>,
@@ -98,19 +101,23 @@ pub struct EncodedFile {
 
 impl EncodedFile {
     pub fn prepare(
-        film: &[Shot],
+        film: &Film,
         cfg: &Settings,
         progress: &Progress,
         cache: &FrameCache,
     ) -> Result<Self> {
-        let tmp = tempfile::Builder::new().prefix(".gifcam-").tempfile()?;
-        Self::encode(tmp, cfg.default_format.into(), film, cfg, progress, cache)
+        let out = Output::from(cfg.default_format);
+        let tmp = tempfile::Builder::new()
+            .prefix("GifCam-")
+            .suffix(&format!(".{}", out.ext()))
+            .tempfile()?;
+        Self::encode(tmp, out, film, cfg, progress, cache)
     }
 
     fn encode(
         tmp: tempfile::NamedTempFile,
         out: Output,
-        film: &[Shot],
+        film: &Film,
         cfg: &Settings,
         progress: &Progress,
         cache: &FrameCache,
@@ -124,13 +131,9 @@ impl EncodedFile {
                 stats: webp::write(file, film, cfg, progress)?,
                 ..Default::default()
             },
-            Output::Mp4 | Output::Avi => {
-                let fps = cfg.fps[cfg.rate];
-                if out == Output::Mp4 {
-                    video::mp4(file, film, fps, progress)?;
-                } else {
-                    video::avi(file, film, fps, progress)?;
-                }
+            Output::Mp4 => video::mp4(file, film, cfg, progress)?,
+            Output::Avi => {
+                video::avi(file, film, cfg.capture_fps(), progress)?;
                 Report {
                     format: out,
                     ..Default::default()
@@ -140,8 +143,7 @@ impl EncodedFile {
         progress.check()?;
         report.bytes = file.metadata()?.len();
         ensure!(
-            report.bytes > 0
-                && (!matches!(out, Output::Gif | Output::Webp) || !report.stats.is_empty()),
+            report.bytes > 0 && (out == Output::Avi || !report.stats.is_empty()),
             "{}",
             crate::tr("编码结果为空", "Empty output")
         );
@@ -184,7 +186,7 @@ impl EncodedFile {
 pub fn export_once(
     path: &Path,
     out: Output,
-    film: &[Shot],
+    film: &Film,
     cfg: &Settings,
     progress: &Progress,
 ) -> Result<Arc<Report>> {
